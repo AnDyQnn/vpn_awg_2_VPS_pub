@@ -44,7 +44,7 @@ def _style_sheet(ws, header_row=1, autofilter=True):
     ws.freeze_panes = ws.cell(row=header_row + 1, column=1).coordinate
     if autofilter and ws.max_column >= 1 and ws.max_row >= 1:
         ws.auto_filter.ref = ws.dimensions
-from utils import dt_to_moscow, BASE_BYPASS, ROUTING_VERSION, is_agent
+from utils import dt_to_moscow, BASE_BYPASS, OLD_BASE_BYPASS, ROUTING_VERSION, is_agent
 
 CONFIGS_DIR = Path("/volumes/configs")
 WG_CONF_PATH = Path("/volumes/wireguard/wg0.conf")
@@ -585,14 +585,36 @@ class Database:
                 );
             """)
 
-            # Первичное наполнение базовым списком (дата-центро-враждебные РФ-сервисы)
+            # Первичное наполнение стартовым списком. Только имена: подсети
+            # бот найдёт сам (monitor.fill_bypass_cidrs) — пустая запись и есть
+            # знак «ещё не резолвилось».
             existing = await self.fetch_val("SELECT COUNT(*) FROM bypass_exclusions")
             if not existing:
-                for domain, cidrs, note in BASE_BYPASS:
+                for domain, note in BASE_BYPASS:
                     await self.execute(
-                        "INSERT INTO bypass_exclusions (domain, cidrs, note, source) VALUES ($1,$2,$3,'base') ON CONFLICT (domain) DO NOTHING",
-                        domain, cidrs, note
+                        "INSERT INTO bypass_exclusions (domain, cidrs, note, source) VALUES ($1,'',$2,'base') ON CONFLICT (domain) DO NOTHING",
+                        domain, note
                     )
+                await self.set_setting("bypass_names_v1", "1")
+            elif not await self.get_setting("bypass_names_v1"):
+                # Один раз для уже установленных: подсети, вписанные руками в
+                # старый стартовый список, сбрасываем — бот перерезолвит. Только
+                # если владелец их не менял.
+                for domain, old in OLD_BASE_BYPASS.items():
+                    await self.execute(
+                        "UPDATE bypass_exclusions SET cidrs='' "
+                        "WHERE domain=$1 AND source='base' AND cidrs=$2", domain, old)
+                # Имена входа в Госуслуги — там, где Госуслуги в списке есть. Удалённое
+                # владельцем обратно не возвращаем.
+                if await self.fetch_val(
+                        "SELECT COUNT(*) FROM bypass_exclusions WHERE domain='gosuslugi.ru'"):
+                    for domain, note in BASE_BYPASS:
+                        if domain.endswith(".gosuslugi.ru"):
+                            await self.execute(
+                                "INSERT INTO bypass_exclusions (domain, cidrs, note, source) "
+                                "VALUES ($1,'',$2,'base') ON CONFLICT (domain) DO NOTHING",
+                                domain, note)
+                await self.set_setting("bypass_names_v1", "1")
 
         except Exception as e:
             print(f"Migration error: {e}")

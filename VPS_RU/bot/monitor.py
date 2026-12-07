@@ -1382,9 +1382,16 @@ async def bypass_reresolve_loop(app):
     OpenWRT-шлюза (там домен→ipset по таймеру). ВАЖНО: у уже выданных клиентов bypass запечён
     в AllowedIPs их .conf — новые IP они получат лишь при ПЕРЕВЫПУСКЕ конфига; здесь свежими
     остаются БД и все новые/перевыпущенные ключи + авто-добавление «уехавших» /24."""
+    # Пустые записи заполняем сразу, без ожидания: пока они пустые, выданный
+    # ключ уходит без этих исключений.
+    try:
+        await fill_bypass_cidrs(app)
+    except Exception as e:
+        print(f"fill_bypass_cidrs error: {e}")
     await asyncio.sleep(120)  # дать боту/БД подняться
     while True:
         try:
+            await fill_bypass_cidrs(app)
             await _auto_absorb_drift(app)
         except Exception as e:
             print(f"bypass_reresolve_loop error: {e}")
@@ -1424,6 +1431,35 @@ async def _send_upgrade_notices(app):
     if sent:
         await db.log_event("Routing", f"Daily upgrade notice sent ({sent} msg).")
     return sent
+
+async def fill_bypass_cidrs(app=None):
+    """Находит подсети для записей, у которых их нет: стартовый список хранит только
+    имена. Резолвит имя и берёт /24 вокруг каждого адреса — так же, как ручное
+    добавление.
+
+    Версию маршрутизации поднимаем ОДИН раз, если что-то заполнилось: заполненная
+    запись меняет то, что попадает в конфиг, и выданным без неё ключам нужен
+    перевыпуск. Не разрешилось — оставляем пустой, попробуем через час.
+    Возвращает список (домен, [подсети])."""
+    rows = [r for r in await db.get_bypass_exclusions() if not (r['cidrs'] or '').strip()]
+    filled = []
+    for r in rows:
+        res = await asyncio.to_thread(analyze_resource, r['domain'])
+        if res.get("error") or not res.get("cidrs"):
+            print(f"Исключения: {r['domain']} не разрешился — {res.get('error')}", flush=True)
+            continue
+        cidrs = res["cidrs"][:MAX_CIDRS_PER_DOMAIN]
+        await db.add_bypass_exclusion(r['domain'], cidrs, note=r['note'] or '',
+                                      source=r['source'] or 'base', bump=False)
+        filled.append((r['domain'], cidrs))
+    if filled:
+        version = await db.bump_routing_version()
+        await db.log_event("Routing", "Bypass resolved: " + "; ".join(
+            f"{d}={','.join(c)}" for d, c in filled))
+        print(f"Исключения: подсети найдены для {len(filled)} имён, "
+              f"версия маршрутизации {version}", flush=True)
+    return filled
+
 
 async def _auto_absorb_drift(app=None):
     """Сам сканирует адреса исключений и при дрейфе IP (адрес сервиса вышел за пределы
