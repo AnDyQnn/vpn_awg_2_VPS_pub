@@ -220,6 +220,7 @@ class DnsNames(BaseModel):
     # адрес человека → верхний DNS, который он выбрал при выдаче ключа.
     # Без этого заворот на узел отнял бы у людей их выбор (например AdGuard).
     upstreams: dict = {}
+    fallbacks: dict = {}
 
 
 class ProtocolSwitch(BaseModel):
@@ -1032,7 +1033,7 @@ def apply_dns_filters(clients, everyone=False):
 DNS_NAMES_FILE = f"{CONF_DIR}/dns_names.json"
 
 
-def apply_dns_names(names, upstreams=None, zone=None):
+def apply_dns_names(names, upstreams=None, zone=None, fallbacks=None):
     """Записывает таблицу имён и пересобирает заворот DNS.
 
     Заворот общий, а не по адресам: имя должно работать у всех, иначе «зайди на
@@ -1041,6 +1042,7 @@ def apply_dns_names(names, upstreams=None, zone=None):
     возможности."""
     with open(DNS_NAMES_FILE, "w") as f:
         json.dump({"names": names or {}, "upstreams": upstreams or {},
+                   "fallbacks": fallbacks or {},
                    "zone": zone or "", "saved_at": int(time.time())}, f)
     rebuild_dns_chain(names=names)
     return len(names or {})
@@ -1761,7 +1763,16 @@ def set_dns_names(req: DnsNames):
         names = {str(k).lower().rstrip("."): str(v)
                  for k, v in (req.names or {}).items() if v}
         ups = {str(k): str(v) for k, v in (req.upstreams or {}).items() if v}
-        count = apply_dns_names(names, ups, (req.zone or "").strip().lower())
+        fallbacks = {}
+        for k, v in (getattr(req, "fallbacks", None) or {}).items():
+            k = str(k)
+            try:
+                value = str(ipaddress.IPv4Address(str(v)))
+            except ipaddress.AddressValueError:
+                continue
+            if k in ups and value != ups[k]:
+                fallbacks[k] = value
+        count = apply_dns_names(names, ups, (req.zone or "").strip().lower(), fallbacks)
         return {"status": "ok", "names": count}
     except Exception as e:
         raise HTTPException(status_code=500, detail=str(e))

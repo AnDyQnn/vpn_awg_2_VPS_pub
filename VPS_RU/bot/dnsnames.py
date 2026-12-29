@@ -237,21 +237,36 @@ async def client_upstreams():
     Берётся из его же конфига: там строка `DNS = ...`, записанная при выдаче
     ключа. Ради этого и читаем файлы, а не гадаем: часть людей сознательно
     выбрала AdGuard, и заворот на узел не должен у них это отнять."""
+    import ipaddress
     import re
     from pathlib import Path
     from utils import CONFIGS_DIR
 
     by_name = {}
+    fallbacks = {}
     try:
         for path in Path(CONFIGS_DIR).glob("*.conf"):
             text = path.read_text(encoding="utf-8", errors="ignore")
-            dns = re.search(r"^DNS\s*=\s*([^\n,]+)", text, re.MULTILINE)
+            dns = re.search(r"^DNS\s*=\s*([^\r\n]+)", text, re.MULTILINE)
             addr = re.search(r"^Address\s*=\s*([\d.]+)", text, re.MULTILINE)
             if dns and addr:
-                by_name[addr.group(1).strip()] = dns.group(1).strip()
+                resolvers = []
+                for item in dns.group(1).split(","):
+                    try:
+                        value = str(ipaddress.IPv4Address(item.strip()))
+                    except ipaddress.AddressValueError:
+                        continue  # search domain, not an IPv4 resolver
+                    if value not in resolvers:
+                        resolvers.append(value)
+                if resolvers:
+                    ip = addr.group(1).strip()
+                    by_name[ip] = resolvers[0]
+                    fallbacks.pop(ip, None)
+                    if len(resolvers) > 1:
+                        fallbacks[ip] = resolvers[1]
     except Exception as e:
         print(f"Имена: не удалось прочитать конфиги: {e}")
-    return by_name
+    return by_name, fallbacks
 
 
 async def apply_names(reason: str = ""):
@@ -267,11 +282,13 @@ async def apply_names(reason: str = ""):
         return False, f"не удалось собрать имена: {e}"
 
     try:
+        upstreams, fallbacks = await client_upstreams()
         async with api_session() as session:
             async with session.post(f"{WG_API_URL}/dns/names",
                                     json={"names": table,
                                           "zone": zone(),
-                                          "upstreams": await client_upstreams()},
+                                          "upstreams": upstreams,
+                                          "fallbacks": fallbacks},
                                     timeout=15) as resp:
                 if resp.status != 200:
                     return False, f"узел отклонил имена: {await resp.text()}"

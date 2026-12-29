@@ -750,6 +750,7 @@ class Names:
     def __init__(self):
         self.map = {}
         self.upstreams = {}
+        self.fallbacks = {}
         self.mtime = 0
 
     def maybe_reload(self):
@@ -773,6 +774,9 @@ class Names:
         # Чей запрос куда пересылать наверх. Пусто — значит всем общий.
         self.upstreams = {str(k): str(v)
                           for k, v in (raw.get("upstreams") or {}).items() if v}
+        self.fallbacks = {str(k): str(v)
+                          for k, v in (raw.get("fallbacks") or {}).items()
+                          if v and str(k) in self.upstreams}
         self.zone = str(raw.get("zone") or "").lower().strip(".")
         print(f"Имена: загружено {len(self.map)}, "
               f"своих DNS у {len(self.upstreams)} адресов", flush=True)
@@ -935,27 +939,63 @@ class DnsProtocol(asyncio.DatagramProtocol):
                 self.transport.sendto(build_no_records(data, qend), addr)
                 return
         try:
-            answer = await forward(data, upstream=NAMES.upstream_for(addr[0]))
+            answer = await forward_with_fallback(data, NAMES.upstream_for(addr[0]),
+                                                 NAMES.fallbacks.get(addr[0]))
         except Exception:
             answer = build_servfail(data)
         self.transport.sendto(answer, addr)
 
 
-async def forward(data, timeout=3.0, upstream=None):
+async def forward(data, timeout=3.0, upstream=None, tcp=False):
     """Пересылает запрос наверх. По умолчанию — общий DNS, но у человека может
     быть свой: он выбрал его при выдаче ключа, и заворот на узел не повод
     этот выбор отменять."""
     target = upstream or UPSTREAM
     host, _, port = str(target).partition(":")
+    port = int(port) if port.isdigit() else 53
+    if tcp:
+        # DNS over TCP must also use TCP upstream: a truncated UDP reply
+        # cannot satisfy the client's retry over a stream.
+        async def exchange():
+            reader, writer = await asyncio.open_connection(host, port, family=socket.AF_INET)
+            try:
+                writer.write(struct.pack("!H", len(data)) + data)
+                await writer.drain()
+                length = struct.unpack("!H", await reader.readexactly(2))[0]
+                return await reader.readexactly(length)
+            finally:
+                writer.close()
+        return await asyncio.wait_for(exchange(), timeout)
     loop = asyncio.get_event_loop()
     sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
     sock.setblocking(False)
     try:
-        await loop.sock_connect(sock, (host, int(port) if port.isdigit() else 53))
+        await loop.sock_connect(sock, (host, port))
         await loop.sock_sendall(sock, data)
         return await asyncio.wait_for(loop.sock_recv(sock, 4096), timeout)
     finally:
         sock.close()
+
+
+async def forward_with_fallback(data, upstream, fallback=None, tcp=False, timeout=3.0):
+    # Only use a secondary resolver explicitly configured for this client.
+    # NXDOMAIN/NODATA are valid DNS answers, never a reason to bypass policy.
+    if not fallback or fallback == upstream:
+        return await forward(data, timeout=timeout, upstream=upstream, tcp=tcp)
+    primary_error = None
+    for target in (upstream, fallback):
+        try:
+            reply = await forward(data, timeout=timeout / 2, upstream=target, tcp=tcp)
+            if len(reply) < 12 or reply[:2] != data[:2] or not (reply[2] & 0x80):
+                raise ValueError("Invalid upstream DNS response")
+        except (OSError, ValueError, asyncio.TimeoutError, asyncio.IncompleteReadError):
+            continue
+        if reply[3] & 15 != 2 or target == fallback:
+            return reply
+        primary_error = reply
+    if primary_error is not None:
+        return primary_error
+    raise TimeoutError("Both configured DNS upstreams failed")
 
 
 def _tcp_blocked(ip, name):
@@ -994,7 +1034,8 @@ async def handle_tcp(reader, writer):
                     answer = build_no_records(data, qend)
         if answer is None:
             try:
-                answer = await forward(data, upstream=NAMES.upstream_for(ip))
+                answer = await forward_with_fallback(data, NAMES.upstream_for(ip),
+                                                     NAMES.fallbacks.get(ip), tcp=True)
             except Exception:
                 answer = build_servfail(data)
         writer.write(struct.pack("!H", len(answer)) + answer)

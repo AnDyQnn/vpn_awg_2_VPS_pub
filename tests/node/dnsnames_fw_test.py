@@ -106,4 +106,26 @@ assert "-s 10.13.13.9/32" in body, "заворот для фильтруемог
 assert "-s 10.13.13.0/24" in body, "заворот для имён не встал"
 print("оба вида правил живут в одной цепочке: ок")
 
+print("\n=== configured primary/secondary DNS and old API compatibility ===")
+import sys
+sys.path.insert(0, "/app")
+import dnsfilter
+peer = "10.13.13.20"
+req = type("R", (), {"names": {"panel.vpn": "10.13.13.1"},
+                     "upstreams": {peer: "192.0.2.1", "10.13.13.21": "192.0.2.3"},
+                     "fallbacks": {peer: "192.0.2.2", "10.13.13.21": "example.test", "10.13.13.22": "192.0.2.4"},
+                     "zone": "vpn"})()
+assert ns["set_dns_names"](req)["status"] == "ok"
+loaded = dnsfilter.Names()
+loaded.maybe_reload()
+assert loaded.upstream_for(peer) == "192.0.2.1"
+assert loaded.fallbacks == {peer: "192.0.2.2"}, loaded.fallbacks
+assert loaded.lookup("panel.vpn") == "10.13.13.1"
+old = type("R", (), {"names": {}, "upstreams": {peer: "192.0.2.1"}, "zone": "vpn"})()
+assert ns["set_dns_names"](old)["status"] == "ok"
+loaded = dnsfilter.Names()
+loaded.maybe_reload()
+assert loaded.upstream_for(peer) == "192.0.2.1" and loaded.fallbacks == {}
+print("PASS: DNS pair survives API and cache; invalid/unconfigured secondary discarded; old request works")
+
 print("\nВСЁ ПРОШЛО")
