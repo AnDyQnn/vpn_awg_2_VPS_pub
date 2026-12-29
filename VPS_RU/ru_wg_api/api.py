@@ -6,6 +6,8 @@ import urllib.request
 import re
 import time
 import ipaddress
+import threading
+from functools import wraps
 from typing import List, Optional
 from fastapi import FastAPI, HTTPException, Depends, Request
 from pydantic import BaseModel
@@ -281,6 +283,38 @@ if ENV_SERVER_URL and ENV_SERVER_URL != "0.0.0.0":
     FINAL_SERVER_IP = ENV_SERVER_URL
 else:
     FINAL_SERVER_IP = get_public_ip()
+
+_peer_config_lock = threading.RLock()
+
+
+def _peer_config_locked(fn):
+    @wraps(fn)
+    def locked(*args, **kwargs):
+        with _peer_config_lock:
+            return fn(*args, **kwargs)
+    return locked
+
+
+def _has_uuid(block, uid):
+    # UUID is a complete comment value, not a prefix of a different peer.
+    match = re.search(r"(?m)^[ \t]*(?:# PAUSED )?# UUID = (\S+)[ \t]*$", block)
+    return bool(match and match.group(1) == uid)
+
+
+def _write_peer_config(content):
+    # Same directory: os.replace is atomic; a partial write never replaces wg0.conf.
+    import tempfile
+    fd, temp = tempfile.mkstemp(prefix=".wg0-", dir=os.path.dirname(CONF_FILE) or ".")
+    try:
+        with os.fdopen(fd, "w") as f:
+            f.write(content)
+            f.flush()
+            os.fsync(f.fileno())
+        os.replace(temp, CONF_FILE)
+    finally:
+        if os.path.exists(temp):
+            os.unlink(temp)
+
 
 def read_config_blocks():
     if not os.path.exists(CONF_FILE): return[]
@@ -743,7 +777,6 @@ def _hook_after_accounting(chain, spec):
 
 def _acl_ensure_chain():
     subprocess.run(f"iptables -N {ACL_CHAIN}", shell=True, stderr=subprocess.DEVNULL)
-    subprocess.run(f"iptables -F {ACL_CHAIN}", shell=True, stderr=subprocess.DEVNULL)
     # Без привязки к интерфейсу: адрес назначения из туннельной сети однозначно
     # говорит, что это свои.
     hook = f"-d {TUNNEL_NET} -j {ACL_CHAIN}"
@@ -762,56 +795,48 @@ def _acl_ensure_chain():
 def _acl_rule_spec(ip, grant):
     """Строит спецификацию правила. Порт без протокола бессмыслен, поэтому при
     указанном порте протокол обязателен — иначе правило молча не добавится."""
-    spec = f"-s {ip} -d {grant['cidr']}"
+    import ipaddress
+    ip = str(ipaddress.IPv4Address(ip))
+    cidr = str(ipaddress.IPv4Network(grant["cidr"], strict=False))
+    spec = f"-s {ip} -d {cidr}"
     proto = (grant.get("proto") or "any").lower()
     port = grant.get("port")
+    if proto not in ("any", "tcp", "udp"):
+        raise ValueError("unsupported ACL protocol")
+    if port is not None and (proto not in ("tcp", "udp") or not 1 <= int(port) <= 65535):
+        raise ValueError("invalid ACL port")
     if proto in ("tcp", "udp"):
         spec += f" -p {proto}"
-        if port:
-            spec += f" --dport {port}"
+        if port is not None:
+            spec += f" --dport {int(port)}"
     return spec
 
 
 def apply_acl(peers):
     """Пересобирает цепочку целиком: список пиров с ограничениями и что каждому можно.
     Пира нет в списке — правил на него нет, и он ходит куда угодно (роли не назначены)."""
-    _acl_ensure_chain()
-    # Ответный трафик уже разрешённых сессий и весь путь в интернет через агента.
-    subprocess.run(f"iptables -A {ACL_CHAIN} -d {DE_AGENT_IP} -j RETURN",
-                   shell=True, stderr=subprocess.DEVNULL)
-    # Панель узла — закрыть до того, как разрешим узел целиком. В INPUT она
-    # закрыта правилом с «-i wg0»; здесь — второй замок на случай, если пакет
-    # придёт к узлу не с wg0.
-    subprocess.run(f"iptables -A {ACL_CHAIN} -d {NODE_IP} -p tcp --dport 8000 "
-                   f"-j REJECT --reject-with tcp-reset",
-                   shell=True, stderr=subprocess.DEVNULL)
-    # Сам узел — раньше любой роли: резолвер и страница отказа.
-    subprocess.run(f"iptables -A {ACL_CHAIN} -d {NODE_IP} -j RETURN",
-                   shell=True, stderr=subprocess.DEVNULL)
-    subprocess.run(f"iptables -A {ACL_CHAIN} -m conntrack "
-                   f"--ctstate ESTABLISHED,RELATED -j RETURN",
-                   shell=True, stderr=subprocess.DEVNULL)
+    import ipaddress
+    # Build and validate the entire policy before touching the live table.
+    rules = [
+        f"-d {DE_AGENT_IP} -j RETURN",
+        f"-d {NODE_IP} -p tcp --dport 8000 -j REJECT --reject-with tcp-reset",
+        f"-d {NODE_IP} -j RETURN",
+        "-m conntrack --ctstate ESTABLISHED,RELATED -j RETURN",
+    ]
     applied = 0
     for peer in peers:
-        ip = peer.get("ip")
-        if not ip:
-            continue
+        ip = str(ipaddress.IPv4Address(peer["ip"]))
         for grant in peer.get("allow", []):
-            if not grant.get("cidr"):
-                continue
-            subprocess.run(f"iptables -A {ACL_CHAIN} {_acl_rule_spec(ip, grant)} -j RETURN",
-                           shell=True, stderr=subprocess.DEVNULL)
+            rules.append(f"{_acl_rule_spec(ip, grant)} -j RETURN")
             applied += 1
-        # Замыкающий запрет — ЯВНЫЙ отказ, а не молчаливый DROP.
-        # DROP заставляет клиента ждать таймаута: человек видит «висит» и идёт
-        # чинить сеть, которая исправна. Отказ приходит мгновенно и читается как
-        # «закрыто», а не «сломалось».
-        subprocess.run(f"iptables -A {ACL_CHAIN} -s {ip} -p tcp "
-                       f"-j REJECT --reject-with tcp-reset",
-                       shell=True, stderr=subprocess.DEVNULL)
-        subprocess.run(f"iptables -A {ACL_CHAIN} -s {ip} "
-                       f"-j REJECT --reject-with icmp-port-unreachable",
-                       shell=True, stderr=subprocess.DEVNULL)
+        rules += [f"-s {ip} -p tcp -j REJECT --reject-with tcp-reset",
+                  f"-s {ip} -j REJECT --reject-with icmp-port-unreachable"]
+    _acl_ensure_chain()
+    payload = "\n".join(["*filter", f"-F {ACL_CHAIN}"] +
+                        [f"-A {ACL_CHAIN} {r}" for r in rules] + ["COMMIT", ""])
+    # Atomic commit: if iptables rejects a rule, previous rules remain active.
+    subprocess.run(["iptables-restore", "--noflush", "--wait", "5"], input=payload,
+                   text=True, check=True, capture_output=True, timeout=10)
     return applied
 
 
@@ -827,8 +852,6 @@ BLOCK_PAGE_IP = "10.13.13.1"            # страница отказа живё
 
 def _acl_web_ensure_chain():
     subprocess.run(f"iptables -t nat -N {ACL_WEB_CHAIN}", shell=True,
-                   stderr=subprocess.DEVNULL)
-    subprocess.run(f"iptables -t nat -F {ACL_WEB_CHAIN}", shell=True,
                    stderr=subprocess.DEVNULL)
     hook = f"-d {TUNNEL_NET} -j {ACL_WEB_CHAIN}"
     # PREROUTING — для пиров, OUTPUT — для запросов, рождённых на узле.
@@ -849,28 +872,20 @@ def apply_acl_web(peers):
 
     Запрос после заворота адресован уже самому узлу и уходит в INPUT, поэтому
     запрет в FORWARD его не касается — порядок таблиц тут работает на нас."""
-    _acl_web_ensure_chain()
-    # Сам узел — не закрытый сервис: на нём DNS и эта же страница. Без
-    # исключения запрос человека с ролью на адрес узла (браузер, проверка
-    # связи в приложении) заворачивался «на отказ» и писался инцидентом
-    # «доступы» — тревога о том, что ничего не закрыто.
-    subprocess.run(f"iptables -t nat -A {ACL_WEB_CHAIN} -d {BLOCK_PAGE_IP} -j RETURN",
-                   shell=True, stderr=subprocess.DEVNULL)
+    import ipaddress
+    rules = [f"-d {BLOCK_PAGE_IP} -j RETURN"]
     for peer in peers:
-        ip = peer.get("ip")
-        if not ip:
-            continue
+        ip = str(ipaddress.IPv4Address(peer["ip"]))
         for grant in peer.get("allow", []):
-            if not grant.get("cidr"):
-                continue
-            subprocess.run(f"iptables -t nat -A {ACL_WEB_CHAIN} "
-                           f"{_acl_rule_spec(ip, grant)} -j RETURN",
-                           shell=True, stderr=subprocess.DEVNULL)
+            rules.append(f"{_acl_rule_spec(ip, grant)} -j RETURN")
         for port, target in ACL_WEB_PORTS.items():
-            subprocess.run(f"iptables -t nat -A {ACL_WEB_CHAIN} -s {ip} -p tcp "
-                           f"--dport {port} -j DNAT "
-                           f"--to-destination {BLOCK_PAGE_IP}:{target}",
-                           shell=True, stderr=subprocess.DEVNULL)
+            rules.append(f"-s {ip} -p tcp --dport {port} -j DNAT "
+                         f"--to-destination {BLOCK_PAGE_IP}:{target}")
+    _acl_web_ensure_chain()
+    payload = "\n".join(["*nat", f"-F {ACL_WEB_CHAIN}"] +
+                        [f"-A {ACL_WEB_CHAIN} {r}" for r in rules] + ["COMMIT", ""])
+    subprocess.run(["iptables-restore", "--noflush", "--wait", "5"], input=payload,
+                   text=True, check=True, capture_output=True, timeout=10)
 
 
 def save_acl_state(peers):
@@ -1470,6 +1485,7 @@ def get_next_ip():
 # --- API ENDPOINTS ---
 
 @app.get("/api/backup_config")
+@_peer_config_locked
 def get_backup_config():
     try:
         conf, priv, pub = "", "", ""
@@ -1484,6 +1500,7 @@ def get_backup_config():
         raise HTTPException(status_code=500, detail=str(e))
 
 @app.post("/api/restore_config")
+@_peer_config_locked
 def restore_backup_config(data: BackupData):
     try:
         with open(CONF_FILE, "w") as f: f.write(data.conf)
@@ -1526,6 +1543,7 @@ def status():
         return {"peers_count": 0, "active_peers": 0, "status": "error", "detail": str(e)}
 
 @app.get("/api/peers")
+@_peer_config_locked
 def get_peers():
     try:
         output = subprocess.check_output(["wg", "show", "wg0", "dump"]).decode().strip().split('\n')
@@ -1574,6 +1592,7 @@ def get_accounting():
 
 
 @app.post("/api/acl")
+@_peer_config_locked
 def set_acl(req: AclApply):
     """Принимает готовый список ограничений и применяет его целиком.
 
@@ -1904,6 +1923,7 @@ def api_protocols(req: ProtocolSwitch):
 
 
 @app.post("/api/reload")
+@_peer_config_locked
 def reload_vpn():
     try:
         setup_network()
@@ -1983,6 +2003,7 @@ def bypass_check(req: BypassCheck):
     ]}
 
 @app.post("/api/peers")
+@_peer_config_locked
 def create_peer(req: PeerCreate):
     try:
         priv_key = subprocess.check_output(["wg", "genkey"]).decode().strip()
@@ -1996,6 +2017,10 @@ def create_peer(req: PeerCreate):
         client_ip = "10.13.13.254" if is_de_agent else get_next_ip()
         # Свой uuid выдумываем, только если мастер не дал своего.
         uid = (req.uid or "").strip() or str(uuid.uuid4())
+        if not re.fullmatch(r"[A-Za-z0-9_-]{1,128}", uid) or any(c in req.name for c in "\r\n"):
+            raise HTTPException(status_code=400, detail="Invalid peer identity")
+        if any(_has_uuid(b, uid) for b in read_config_blocks()):
+            raise HTTPException(status_code=409, detail="Peer UUID already exists")
 
         target_dns = "94.140.14.14, 94.140.15.15" if req.dns_type == "adblock" else "1.1.1.1, 1.0.0.1"
 
@@ -2028,16 +2053,24 @@ PersistentKeepalive = 25"""
 
         peer_block = f"\n[Peer]\n# Name = {req.name}\n# UUID = {uid}\nPublicKey = {pub_key}\nAllowedIPs = {server_allowed_ips}\n"
         
-        with open(CONF_FILE, "a") as f: f.write(peer_block)
+        # First apply the kernel change; only a successfully created peer is persisted.
         run_cmd(["wg", "set", "wg0", "peer", pub_key, "allowed-ips", server_allowed_ips])
+        try:
+            _write_peer_config("".join(read_config_blocks()) + peer_block)
+        except Exception:
+            run_cmd(["wg", "set", "wg0", "peer", pub_key, "remove"])
+            raise
         if not is_de_agent:
             acct_add(client_ip)
 
         return {"uid": uid, "config": config_content, "client_ip": client_ip}
+    except HTTPException:
+        raise
     except Exception as e:
         raise HTTPException(status_code=500, detail=str(e))
 
 @app.post("/api/kill_ghost")
+@_peer_config_locked
 def kill_ghost(target: GhostTarget):
     try:
         run_cmd(["wg", "set", "wg0", "peer", target.public_key, "remove"])
@@ -2048,46 +2081,49 @@ def kill_ghost(target: GhostTarget):
                 if (b.strip().startswith("[Peer]") or b.strip().startswith("# PAUSED")) and f"PublicKey = {target.public_key}" in b:
                     continue 
                 new_blocks.append(b)
-            with open(CONF_FILE, 'w') as f: f.write("".join(new_blocks))
+            _write_peer_config("".join(new_blocks))
         return {"status": "killed"}
     except Exception as e:
         raise HTTPException(status_code=500, detail=str(e))
 
 @app.post("/api/peers/{uid}/pause")
+@_peer_config_locked
 def pause_peer(uid: str):
     try:
         blocks = read_config_blocks()
         new_blocks =[]
         found = False
         for b in blocks:
-            if f"# UUID = {uid}" in b:
+            if _has_uuid(b, uid):
                 found = True
                 if b.strip().startswith("# PAUSED"):
                     new_blocks.append(b)
                     continue
                 pub_match = re.search(r"PublicKey\s*=\s*(\S+)", b)
                 if pub_match:
-                    try: run_cmd(["wg", "set", "wg0", "peer", pub_match.group(1).strip(), "remove"])
-                    except: pass
+                    run_cmd(["wg", "set", "wg0", "peer", pub_match.group(1).strip(), "remove"])
                 paused_b = "\n".join([f"# PAUSED {line}" if line.strip() else line for line in b.splitlines()]) + "\n"
                 new_blocks.append(paused_b)
             else:
                 new_blocks.append(b)
 
         if not found: raise HTTPException(status_code=404, detail="Peer not found")
-        with open(CONF_FILE, "w") as f: f.write("".join(new_blocks))
+        _write_peer_config("".join(new_blocks))
         return {"status": "paused"}
+    except HTTPException:
+        raise
     except Exception as e:
         raise HTTPException(status_code=500, detail=str(e))
 
 @app.post("/api/peers/{uid}/resume")
+@_peer_config_locked
 def resume_peer(uid: str):
     try:
         blocks = read_config_blocks()
         new_blocks =[]
         found = False
         for b in blocks:
-            if f"# UUID = {uid}" in b:
+            if _has_uuid(b, uid):
                 found = True
                 if not b.strip().startswith("# PAUSED"):
                     # Ключ, выпущенный, пока человек стоял на паузе: в файле он
@@ -2098,26 +2134,27 @@ def resume_peer(uid: str):
                     pub_match = re.search(r"PublicKey\s*=\s*(\S+)", b)
                     ip_match = re.search(r"AllowedIPs\s*=\s*(\S+)", b)
                     if pub_match and ip_match:
-                        try: run_cmd(["wg", "set", "wg0", "peer", pub_match.group(1).strip(), "allowed-ips", ip_match.group(1).strip()])
-                        except: pass
+                        run_cmd(["wg", "set", "wg0", "peer", pub_match.group(1).strip(), "allowed-ips", ip_match.group(1).strip()])
                     continue
                 active_b = "\n".join([line.replace("# PAUSED ", "", 1) for line in b.splitlines()]) + "\n"
                 new_blocks.append(active_b)
                 pub_match = re.search(r"PublicKey\s*=\s*(\S+)", active_b)
                 ip_match = re.search(r"AllowedIPs\s*=\s*(\S+)", active_b)
                 if pub_match and ip_match:
-                    try: run_cmd(["wg", "set", "wg0", "peer", pub_match.group(1).strip(), "allowed-ips", ip_match.group(1).strip()])
-                    except: pass
+                    run_cmd(["wg", "set", "wg0", "peer", pub_match.group(1).strip(), "allowed-ips", ip_match.group(1).strip()])
             else:
                 new_blocks.append(b)
 
         if not found: raise HTTPException(status_code=404, detail="Paused peer not found")
-        with open(CONF_FILE, "w") as f: f.write("".join(new_blocks))
+        _write_peer_config("".join(new_blocks))
         return {"status": "resumed"}
+    except HTTPException:
+        raise
     except Exception as e:
         raise HTTPException(status_code=500, detail=str(e))
 
 @app.post("/api/peers/{uid}/retire")
+@_peer_config_locked
 def retire_peer(uid: str):
     """Помечает пира отработавшим, НЕ снимая его.
 
@@ -2130,17 +2167,19 @@ def retire_peer(uid: str):
     """
     try:
         blocks = read_config_blocks()
-        marked = False
-        out = []
-        for b in blocks:
-            if f"# UUID = {uid}" in b and "retired-" not in b:
-                b = b.replace(f"# UUID = {uid}", f"# UUID = retired-{uid}", 1)
-                marked = True
-            out.append(b)
-        if not marked:
+        old_uid = f"retired-{uid}"
+        active = [b for b in blocks if _has_uuid(b, uid)]
+        retired = [b for b in blocks if _has_uuid(b, old_uid)]
+        if retired:
+            if active:
+                raise HTTPException(status_code=409, detail="Previous reissue is still pending")
+            return {"status": "retired", "uid": old_uid}
+        if len(active) != 1:
             raise HTTPException(status_code=404, detail="Peer not found")
-        with open(CONF_FILE, "w") as f:
-            f.write("".join(out))
+        out = [re.sub(r"(?m)(# UUID = )" + re.escape(uid) + r"(?=[ \t]*$)",
+                      lambda m: m.group(1) + old_uid, b, count=1)
+               if _has_uuid(b, uid) else b for b in blocks]
+        _write_peer_config("".join(out))
         return {"status": "retired", "uid": f"retired-{uid}"}
     except HTTPException:
         raise
@@ -2149,18 +2188,18 @@ def retire_peer(uid: str):
 
 
 @app.delete("/api/peers/{uid}")
+@_peer_config_locked
 def delete_peer(uid: str):
     try:
         blocks = read_config_blocks()
         new_blocks =[]
         found = False
         for b in blocks:
-            if f"# UUID = {uid}" in b:
+            if _has_uuid(b, uid):
                 found = True
                 pub_match = re.search(r"PublicKey\s*=\s*(\S+)", b)
                 if pub_match:
-                    try: run_cmd(["wg", "set", "wg0", "peer", pub_match.group(1).strip(), "remove"])
-                    except: pass
+                    run_cmd(["wg", "set", "wg0", "peer", pub_match.group(1).strip(), "remove"])
                 ip_match = re.search(r"AllowedIPs\s*=\s*([\d.]+)/32", b)
                 if ip_match:
                     acct_del(ip_match.group(1))     # счётчик уходит вместе с пиром
@@ -2168,7 +2207,7 @@ def delete_peer(uid: str):
             new_blocks.append(b)
 
         if not found: raise HTTPException(status_code=404, detail="Peer not found")
-        with open(CONF_FILE, "w") as f: f.write("".join(new_blocks))
+        _write_peer_config("".join(new_blocks))
         return {"status": "deleted"}
     except HTTPException: raise
     except Exception as e: raise HTTPException(status_code=500, detail=str(e))

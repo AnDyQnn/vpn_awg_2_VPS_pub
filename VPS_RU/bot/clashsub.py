@@ -28,6 +28,7 @@ import re
 import ssl
 import time
 from urllib.parse import quote
+from datetime import timezone
 
 from aiohttp import web
 
@@ -156,6 +157,12 @@ def build_profile(name, conf, bypass_rows, zone, self_host=""):
     переживает и смену адреса сайта, и CDN."""
     itf, peer = conf["Interface"], conf["Peer"]
     host, _, port = peer["Endpoint"].rpartition(":")
+    host = host.strip("[]")
+    own_hosts = []
+    for value in (host, self_host):
+        if value and value not in own_hosts:
+            own_hosts.append(value)
+    own_domains = [site_name(value) for value in own_hosts if site_name(value)]
     address = itf["Address"].split(",")[0].split("/")[0].strip()
 
     lines = [
@@ -185,8 +192,13 @@ def build_profile(name, conf, bypass_rows, zone, self_host=""):
         "  fake-ip-filter:",
         "    - %s" % _q("+." + zone),
         "    - %s" % _q("+.lan"),
-        "  nameserver:",
     ]
+    # Только публичные имена узла должны разрешаться до первого рукопожатия.
+    # Остальные запросы, включая внутреннюю зону, по-прежнему идут в VPN.
+    if own_domains:
+        lines += ["  proxy-server-nameserver:", "    - system", "  nameserver-policy:"]
+        lines += ["    %s: system" % _q(d) for d in own_domains]
+    lines += ["  nameserver:"]
     lines += ["    - %s" % _q("%s#%s" % (ip, PROXY_NAME)) for ip in conf_dns(itf)]
     lines += [
         "proxies:",
@@ -206,6 +218,9 @@ def build_profile(name, conf, bypass_rows, zone, self_host=""):
         "    udp: true",
         "    mtu: %d" % int(itf.get("MTU") or 1280),
     ]
+    keepalive = peer.get("PersistentKeepalive", "").strip()
+    if keepalive.isdigit() and 0 <= int(keepalive) <= 65535:
+        lines.append("    persistent-keepalive: %d" % int(keepalive))
     awg = []
     for k in _AWG_INT:
         if itf.get(k, "").lstrip("-").isdigit():
@@ -233,17 +248,17 @@ def build_profile(name, conf, bypass_rows, zone, self_host=""):
     # не пропускает, поэтому профиль молча переставал бы обновляться.
     # Напрямую это обычный HTTPS до российского сервера.
     own = []
-    try:
-        ipaddress.ip_address(host)
-        own.append("  - IP-CIDR,%s/32,DIRECT,no-resolve" % host)
-    except ValueError:
-        pass
-    if self_host and self_host != host:
+    for value in own_hosts:
         try:
-            ipaddress.ip_address(self_host)
-            own.append("  - IP-CIDR,%s/32,DIRECT,no-resolve" % self_host)
+            ip = ipaddress.ip_address(value)
+            if ip.version == 4:
+                own.append("  - IP-CIDR,%s/32,DIRECT,no-resolve" % ip)
+            else:
+                own.append("  - IP-CIDR6,%s/128,DIRECT,no-resolve" % ip)
         except ValueError:
-            own.append("  - DOMAIN,%s,DIRECT" % self_host)
+            domain = site_name(value)
+            if domain:
+                own.append("  - DOMAIN,%s,DIRECT" % domain)
     lines += ["rules:"] + own + [
               "  - IP-CIDR,%s,%s,no-resolve" % (TUNNEL_NET, PROXY_NAME),
               "  - DOMAIN-SUFFIX,%s,%s" % (zone, PROXY_NAME)]
@@ -261,12 +276,20 @@ async def profile_for(user):
     path = conf_path(user["name"])
     if not path:
         return None
-    conf = parse_conf(path.read_text(encoding="utf-8", errors="ignore"))
-    if not conf["Interface"].get("PrivateKey") or not conf["Peer"].get("Endpoint"):
+    try:
+        conf = parse_conf(path.read_text(encoding="utf-8"))
+        if not all(conf["Interface"].get(k) for k in ("PrivateKey", "Address")):
+            return None
+        if not all(conf["Peer"].get(k) for k in ("Endpoint", "PublicKey")):
+            return None
+    except (OSError, UnicodeError):
         return None
     from dnsnames import zone
-    return build_profile(user["name"], conf, await db.get_bypass_exclusions(), zone(),
-                         self_host=public_host())
+    bypass = await db.get_bypass_exclusions()
+    try:
+        return build_profile(user["name"], conf, bypass, zone(), self_host=public_host())
+    except (KeyError, ValueError):
+        return None
 
 
 # --- АДРЕС ПОДПИСКИ ----------------------------------------------------------
@@ -418,7 +441,9 @@ async def handle_sub(request):
         return _not_found()
     await db.sub_fetched(user["uuid"])
     up, down = await db.traffic_totals(user["uuid"])
-    expire = int(user["expires_at"].timestamp()) if user.get("expires_at") else 0
+    expires = user.get("expires_at")
+    # БД хранит UTC без tzinfo. Не зависим от часового пояса контейнера.
+    expire = int((expires.replace(tzinfo=timezone.utc) if expires.tzinfo is None else expires).timestamp()) if expires else 0
     filename = quote("%s.yaml" % user["name"], safe="")
     return web.Response(
         body=body.encode(), content_type="text/yaml", charset="utf-8",
@@ -505,22 +530,30 @@ async def serve():
     Без сертификата не слушаем вовсе: в профиле закрытый ключ, отдавать его
     открытым текстом нельзя. Сертификат продлили — перечитываем на месте, без
     перезапуска бота; убрали — закрываем порт."""
-    global _runner
+    global _runner, _site, _ssl_ctx
     runner = web.AppRunner(make_app(), access_log=None, keepalive_timeout=15,
                            max_line_size=4096, max_field_size=4096)
     await runner.setup()
     _runner = runner
     delay = 5
-    while True:
+    try:
+        while True:
+            try:
+                if not cert_ready():
+                    await _close()
+                elif _site is None:
+                    await _open()
+                elif _cert_stamp() != _cert_seen:
+                    _build_ssl()
+                    print("Подписка: сертификат перечитан")
+            except Exception as e:
+                print(f"Подписка: {e}")
+            await asyncio.sleep(delay)
+            delay = 600
+    finally:
         try:
-            if not cert_ready():
-                await _close()
-            elif _site is None:
-                await _open()
-            elif _cert_stamp() != _cert_seen:
-                _build_ssl()
-                print("Подписка: сертификат перечитан")
-        except Exception as e:
-            print(f"Подписка: {e}")
-        await asyncio.sleep(delay)
-        delay = 600
+            await runner.cleanup()
+        finally:
+            _runner = None
+            _site = None
+            _ssl_ctx = None

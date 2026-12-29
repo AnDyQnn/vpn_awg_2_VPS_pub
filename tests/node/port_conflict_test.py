@@ -14,6 +14,7 @@ import re
 import subprocess
 import time
 import typing
+import threading
 
 SRC = "/app/api.py"
 tree = ast.parse(io.open(SRC, encoding="utf-8").read())
@@ -28,7 +29,7 @@ for node in tree.body:
     picked.append(node)
 
 ns = {"subprocess": subprocess, "os": os, "json": json, "time": time, "re": re,
-      "ipaddress": __import__("ipaddress"), "uuid": __import__("uuid"),
+      "threading": threading, "ipaddress": __import__("ipaddress"), "uuid": __import__("uuid"),
       "urllib": __import__("urllib.request"),
       "HTTPException": lambda status_code=500, detail="": Exception(detail),
       "BaseModel": type("BaseModel", (), {}),

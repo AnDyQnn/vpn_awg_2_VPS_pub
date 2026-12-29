@@ -65,6 +65,9 @@ async def _issue_new_config(context, chat_id, user, deliver: bool = True):
         f"Ключ перевыпущен для {name}: новая пара ключей, человек прежний "
         f"(маршрутизация v{rv}); старый пир {retired_uid} ждёт снятия.")
     old_uuid = retired_uid
+    # Журнал очереди должен пережить ошибку Telegram, обрыв доставки и рестарт.
+    # Пир уже создан и конфиг доступен по подписке независимо от Telegram.
+    await _queue_retire([(old_uuid, name, new_uid)])
 
     if deliver:
         await context.bot.send_message(
@@ -77,15 +80,19 @@ async def _issue_new_config(context, chat_id, user, deliver: bool = True):
             ),
             parse_mode=ParseMode.MARKDOWN
         )
-        ok, err = await track_send(
-            new_uid, chat_id,
-            lambda: context.bot.send_document(chat_id=chat_id,
-                                              document=open(c_path, "rb"),
-                                              caption=f"📄 {name}"))
+        with open(c_path, "rb") as document:
+            ok, err = await track_send(
+                new_uid, chat_id,
+                lambda: context.bot.send_document(chat_id=chat_id,
+                                                  document=document,
+                                                  caption=f"📄 {name}"))
         if ok:
-            await context.bot.send_photo(chat_id=chat_id, photo=open(q_path, "rb"))
+            with open(q_path, "rb") as photo:
+                await context.bot.send_photo(chat_id=chat_id, photo=photo)
         else:
             print(f"Перевыпуск {name}: конфиг не доставлен — {err}")
+            await context.bot.send_message(chat_id=chat_id,
+                text="Конфиг готов, но файл не доставлен. Скачайте его из карточки ключа; старый ключ пока работает.")
 
     return old_uuid, name, new_uid
 
@@ -595,7 +602,7 @@ async def client_regen_all_action_handler(update: Update, context: ContextTypes.
         parse_mode=ParseMode.MARKDOWN
     )
 
-    # config-first: сначала выдаём ВСЕ новые конфиги, копим старые пиры на снятие
+    # Для каждого готового конфига очередь сохраняется до доставки.
     retire_list = []
     paused = [k for k in keys if not k.get("is_active", True)]
     if paused:
@@ -617,16 +624,15 @@ async def client_regen_all_action_handler(update: Update, context: ContextTypes.
     await context.bot.send_message(
         chat_id=chat_id,
         text=(
-            f"✅ Новые конфиги выданы. Старые ключи продолжают работать — "
-            f"каждый снимется сам, когда заработает новый. Импортируйте, когда удобно."
+            (f"✅ Новые конфиги подготовлены: {len(retire_list)} из {len(keys)}. "
+             "Старые ключи продолжают работать, пока не заработают новые."
+             if retire_list else
+             "Ни один новый конфиг не подготовлен. Старые ключи не снимаются.")
         ),
         parse_mode=ParseMode.MARKDOWN,
         reply_markup=exit_kb(to_client=True))
     await safe_delete(context, chat_id, query.message.message_id)
 
-    # снятие старых пиров — в фоне, после grace-периода
-    if retire_list:
-        await _queue_retire(retire_list)
 
 # --- НОВОЕ МЕНЮ ПРОВЕРКИ ---
 
@@ -841,14 +847,13 @@ async def client_regen_action(update: Update, context: ContextTypes.DEFAULT_TYPE
 
     # config-first: выдаём новый конфиг, старый пир снимаем в фоне после grace
     try:
-        retire = await _issue_new_config(context, chat_id, user)
+        await _issue_new_config(context, chat_id, user)
     except Exception as e:
         await context.bot.send_message(chat_id=chat_id, text=f"❌ Ошибка перевыпуска: {e}",
         reply_markup=exit_kb(to_client=True))
         return
 
     await safe_delete(context, chat_id, query.message.message_id)
-    await _queue_retire([retire])
 
 async def support_start_handler(update: Update, context: ContextTypes.DEFAULT_TYPE):
     query = update.callback_query

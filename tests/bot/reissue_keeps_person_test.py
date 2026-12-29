@@ -67,6 +67,7 @@ async def main():
     hc.create_peer = fake_create_peer
     wm.retire_peer = fake_retire_peer
 
+    await db.execute("DELETE FROM pending_retire WHERE old_uuid LIKE 'retired-ri-%'")
     await db.execute("DELETE FROM users WHERE uuid LIKE 'ri-%'")
     await db.execute("DELETE FROM roles WHERE name LIKE 'ПЕРЕ-%'")
     await db.execute(
@@ -113,6 +114,8 @@ async def main():
     check("человек в очередь снятия идёт прежний", new_uuid == "ri-1", new_uuid)
     check("на снятие ставится помеченный, а не человек",
           str(old_uuid).startswith("retired-"), old_uuid)
+    check("очередь уже записана до доставки Telegram", bool(await db.fetch_val(
+        "SELECT 1 FROM pending_retire WHERE old_uuid=$1", old_uuid)))
 
     after = await state()
     print()
@@ -130,6 +133,7 @@ async def main():
           "раньше здесь стоял DELETE из таблицы людей")
     check("роли на месте", final["ролей"] == before["ролей"])
 
+    await db.execute("DELETE FROM pending_retire WHERE old_uuid LIKE 'retired-ri-%'")
     await db.execute("DELETE FROM users WHERE uuid LIKE 'ri-%'")
     await db.execute("DELETE FROM roles WHERE name LIKE 'ПЕРЕ-%'")
 

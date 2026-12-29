@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Монитор GitHub Actions для Gateway Hub — без gh CLI, только токен + API.
+"""Монитор GitHub Actions для VPN — без gh CLI, только токен + API.
 
 Использование:
     GH_TOKEN=<token> python scripts/ci_watch.py            # статус последнего прогона
@@ -7,13 +7,13 @@
     GH_TOKEN=<token> python scripts/ci_watch.py --watch     # опрос каждые 30с до завершения
     GH_TOKEN=<token> python scripts/ci_watch.py --download gatewayhub-windows  # скачать артефакт
 
-Токен: fine-grained PAT на репо AnDyQnn/Custom_AmnesiaWG с правами
+Токен: fine-grained PAT на репо AnDyQnn/vpn_awg_2_VPS_pub с правами
        Actions: Read, Contents: Read (этого хватает для статусов, логов, артефактов).
 """
 import json, os, sys, time, urllib.request, urllib.error, zipfile, io
 from urllib.parse import urlparse
 
-REPO = os.environ.get("REPO", "AnDyQnn/Custom_AmnesiaWG")
+REPO = os.environ.get("REPO", "AnDyQnn/vpn_awg_2_VPS_pub")
 TOKEN = os.environ.get("GH_TOKEN") or os.environ.get("GITHUB_TOKEN")
 API = "https://api.github.com"
 

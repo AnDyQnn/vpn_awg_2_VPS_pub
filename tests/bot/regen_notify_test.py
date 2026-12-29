@@ -6,6 +6,7 @@
 ключ был виден лишь в журнале. Теперь о нём приходит сообщение — один раз.
 """
 import asyncio
+import time
 
 from database import db
 import monitor
@@ -31,7 +32,7 @@ class Resp:
 
 class Session:
     def get(self, url, **kw):
-        return Resp([{"uuid": "rn-1", "latest_handshake": 1790000000,
+        return Resp([{"uuid": "rn-1", "latest_handshake": int(time.time()) - 5,
                       "endpoint": "203.0.113.24:5555"},
                      {"uuid": "retired-rn-1", "latest_handshake": 1789999000,
                       "endpoint": "203.0.113.24:4444"}])

@@ -148,7 +148,8 @@ async def sync_wg_config():
                         if len(cur_conf) < 50 or "[Peer]" not in cur_conf:
                             if "[Peer]" in saved_conf:
                                 print("🔄 Restoring wg0.conf and keys from Database Backup...")
-                                await session.post(f"{WG_API_URL}/restore_config", json=saved_data)
+                                async with session.post(f"{WG_API_URL}/restore_config", json=saved_data, timeout=15) as restored:
+                                    restored.raise_for_status()
 
         print("🔍 Проведение аудита ключей (БД vs VPN)...")
         db_users = await db.get_all_users()
@@ -172,7 +173,8 @@ async def sync_wg_config():
                         
                         if should_kill and wg_pubkey:
                             print(f"👻 Удаление 'призрака' при запуске: {wg_pubkey}")
-                            await session.post(f"{WG_API_URL}/kill_ghost", json={"public_key": wg_pubkey, "purge_config": True})
+                            async with session.post(f"{WG_API_URL}/kill_ghost", json={"public_key": wg_pubkey, "purge_config": True}, timeout=5) as killed:
+                                killed.raise_for_status()
                             ghosts += 1
                     
                     if ghosts > 0:
@@ -1750,6 +1752,18 @@ async def post_init(application):
     ]
     state_data["bg_tasks"].update(tasks)
 
+async def post_stop(application):
+    tasks = state_data.pop("bg_tasks", set())
+    for task in tasks:
+        task.cancel()
+    if tasks:
+        await asyncio.gather(*tasks, return_exceptions=True)
+
+
+async def post_shutdown(application):
+    await db.close()
+
+
 async def on_error(update, context):
     """Общий обработчик ошибок бота.
 
@@ -1804,7 +1818,7 @@ if __name__ == "__main__":
     # по одному: одна долгая операция (запрос к узлу, применение фильтров,
     # выгрузка) держала все кнопки у всех, пока не кончится, — снаружи это и
     # было «бот подвисает». Потолок — чтобы шквал нажатий не съел одно ядро.
-    app = (ApplicationBuilder().token(BOT_TOKEN).post_init(post_init)
+    app = (ApplicationBuilder().token(BOT_TOKEN).post_init(post_init).post_stop(post_stop).post_shutdown(post_shutdown)
            .concurrent_updates(8).build())
     
     app.add_handler(CommandHandler("start", start))

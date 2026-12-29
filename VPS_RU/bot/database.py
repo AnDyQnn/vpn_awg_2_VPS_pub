@@ -52,6 +52,7 @@ WG_CONF_PATH = Path("/volumes/wireguard/wg0.conf")
 class Database:
     def __init__(self):
         self.pool = None
+        self._connect_lock = asyncio.Lock()
         # Логин и пароль базы — только из .env (compose собирает из них
         # DATABASE_URL). Запасного адреса с паролем в коде нет: репозиторий
         # публичный, и вшитые сюда учётные данные видел бы каждый.
@@ -61,16 +62,32 @@ class Database:
         if not self.database_url:
             raise RuntimeError("DATABASE_URL не задан — заполните POSTGRES_USER, "
                                "POSTGRES_PASSWORD и POSTGRES_DB в .env")
-        for i in range(5):
+        async with self._connect_lock:
+            if self.pool is not None:
+                return
+            last_error = None
+            for i in range(5):
+                try:
+                    self.pool = await asyncpg.create_pool(dsn=self.database_url)
+                    await self.init_tables()
+                    await self._check_migrations()
+                    print("Успешное подключение к БД")
+                    return
+                except Exception as e:
+                    last_error = e
+                    print(f"Попытка подключения к БД {i+1} неудачна: {e}")
+                    await self.close()
+                    if i < 4:
+                        await asyncio.sleep(2)
+            raise RuntimeError("Подключение к БД или миграции не выполнены") from last_error
+
+    async def close(self):
+        pool, self.pool = self.pool, None
+        if pool is not None:
             try:
-                self.pool = await asyncpg.create_pool(dsn=self.database_url)
-                await self.init_tables()
-                await self._check_migrations()
-                print("Успешное подключение к БД")
-                break
-            except Exception as e:
-                print(f"Попытка подключения к БД {i+1} неудачна: {e}")
-                await asyncio.sleep(2)
+                await asyncio.wait_for(pool.close(), timeout=10)
+            except Exception:
+                pool.terminate()
 
     async def init_tables(self):
         pass
@@ -618,6 +635,7 @@ class Database:
 
         except Exception as e:
             print(f"Migration error: {e}")
+            raise
 
     async def get_seen_version(self, tg_id):
         return await self.fetch_val("SELECT seen_version FROM notify_prefs WHERE tg_id=$1", tg_id)
@@ -645,6 +663,10 @@ class Database:
         await self.execute(
             "UPDATE pending_retire SET first_handshake_at=NOW() "
             "WHERE old_uuid=$1 AND first_handshake_at IS NULL", old_uuid)
+
+    async def reset_retire_handshake(self, old_uuid):
+        await self.execute("UPDATE pending_retire SET first_handshake_at=NULL "
+                           "WHERE old_uuid=$1", old_uuid)
 
     async def mark_retire_notified(self, old_uuid):
         await self.execute("UPDATE pending_retire SET notified=TRUE WHERE old_uuid=$1", old_uuid)
@@ -995,17 +1017,23 @@ class Database:
         новый, и прежняя ссылка перестаёт работать сразу."""
         import secrets
         if not rotate:
-            tok = await self.fetch_val(
+            current = await self.fetch_val(
                 "SELECT token FROM sub_tokens WHERE user_uuid=$1", user_uuid)
-            if tok:
-                return tok
+            if current:
+                return current
         tok = secrets.token_urlsafe(32)
-        await self.execute(
+        if not rotate:
+            # Два одновременных запроса впервые должны получить ОДИН токен.
+            # ON CONFLICT не меняет ни токен, ни статистику прежней ссылки.
+            return await self.fetch_val(
+                """INSERT INTO sub_tokens (user_uuid, token) VALUES ($1,$2)
+                   ON CONFLICT (user_uuid) DO UPDATE SET token=sub_tokens.token
+                   RETURNING token""", user_uuid, tok)
+        return await self.fetch_val(
             """INSERT INTO sub_tokens (user_uuid, token) VALUES ($1,$2)
                ON CONFLICT (user_uuid) DO UPDATE
-               SET token=$2, created_at=NOW(), fetched_at=NULL, fetch_count=0""",
-            user_uuid, tok)
-        return tok
+               SET token=$2, created_at=NOW(), fetched_at=NULL, fetch_count=0
+               RETURNING token""", user_uuid, tok)
 
     async def sub_by_token(self, token):
         """Кто стоит за токеном: запись человека или None."""

@@ -37,6 +37,11 @@ def available():
     return bool(clashsub.public_host()) and clashsub.cert_ready()
 
 
+async def _link(uuid_val):
+    url = await clashsub.sub_url(uuid_val)
+    return url + LINK_SUFFIX if url else ""
+
+
 def _qr_png(text):
     buf = io.BytesIO()
     qrcode.make(text, error_correction=qrcode.constants.ERROR_CORRECT_M).save(buf)
@@ -87,7 +92,10 @@ async def client_sub_handler(update: Update, context: ContextTypes.DEFAULT_TYPE,
                            "AmneziaWG — он работает как прежде.", show_alert=True)
         return
     await query.answer()
-    link = await clashsub.sub_url(uuid_val) + LINK_SUFFIX
+    link = await _link(uuid_val)
+    if not link:
+        await context.bot.send_message(chat_id=query.message.chat_id, text="Подписка временно недоступна. Конфиг AmneziaWG остаётся рабочим.")
+        return
     await _send_sub(context.bot, query.message.chat_id, user, link,
                     f"client_key_manage_{uuid_val}")
 
@@ -111,7 +119,10 @@ async def admin_screen(update: Update, context: ContextTypes.DEFAULT_TYPE, uuid_
         await query.edit_message_text(text, parse_mode=ParseMode.MARKDOWN,
                                       reply_markup=InlineKeyboardMarkup([back]))
         return
-    link = await clashsub.sub_url(uuid_val) + LINK_SUFFIX
+    link = await _link(uuid_val)
+    if not link:
+        await query.edit_message_text("Подписка временно недоступна.", reply_markup=InlineKeyboardMarkup([back]))
+        return
     info = await db.sub_info(uuid_val) or {}
     lines = [f"🔗 *Подписка Clash Mi: {escape_md(user['name'])}*", "",
              f"`{link}`", "",
@@ -138,7 +149,10 @@ async def admin_send(update: Update, context: ContextTypes.DEFAULT_TYPE, uuid_va
     if not user or not user.get("tg_ids") or not available():
         await query.answer("Отправить некуда.", show_alert=True)
         return
-    link = await clashsub.sub_url(uuid_val) + LINK_SUFFIX
+    link = await _link(uuid_val)
+    if not link:
+        await query.answer("Подписка недоступна.", show_alert=True)
+        return
     sent, failed = 0, 0
     for tg in user["tg_ids"]:
         try:
@@ -156,7 +170,9 @@ async def admin_qr(update: Update, context: ContextTypes.DEFAULT_TYPE, uuid_val:
         await query.answer("Подписка недоступна.", show_alert=True)
         return
     await query.answer()
-    link = await clashsub.sub_url(uuid_val) + LINK_SUFFIX
+    link = await _link(uuid_val)
+    if not link:
+        return
     await context.bot.send_photo(chat_id=query.message.chat_id, photo=_qr_png(link))
 
 
@@ -177,7 +193,9 @@ async def admin_rotate(update: Update, context: ContextTypes.DEFAULT_TYPE, uuid_
     if not user:
         await update.callback_query.answer("Ключ не найден.", show_alert=True)
         return
-    await clashsub.sub_url(uuid_val, rotate=True)
+    if not await clashsub.sub_url(uuid_val, rotate=True):
+        await update.callback_query.answer("Подписка недоступна; ссылка не изменена.", show_alert=True)
+        return
     await db.log_event("Subscription", f"Сменена ссылка подписки: {user['name']}")
     await admin_screen(update, context, uuid_val,
                        note="✅ Ссылка сменена, старая больше не работает.")

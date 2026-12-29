@@ -133,22 +133,22 @@ async def apply_filters(reason: str = ""):
     try:
         common = await db.get_common_filters()
         custom = await db.get_custom_blocks()
-    except Exception:
-        common, custom = [], []
+    except Exception as e:
+        return False, f"не удалось прочитать общие фильтры: {e}"
 
     # Мягкий режим: категории, которые не режем, но отмечаем. Что уже режется
     # общей категорией, из наблюдения убираем — там и так запрет.
     try:
         watch = [c for c in await db.get_watch_filters() if c not in common]
-    except Exception:
-        watch = []
+    except Exception as e:
+        return False, f"не удалось прочитать наблюдение: {e}"
 
     # Исключения — вопреки категории. Личные привязаны к ключу, а узел знает
     # только адреса, поэтому здесь же переводим одно в другое.
     try:
         allow_common, allow_by_uuid = await db.get_all_filter_allow()
-    except Exception:
-        allow_common, allow_by_uuid = [], {}
+    except Exception as e:
+        return False, f"не удалось прочитать исключения: {e}"
     allow_clients = {}
     for uuid_val, domains in allow_by_uuid.items():
         for ip in ips.get(uuid_val, []):
@@ -158,8 +158,8 @@ async def apply_filters(reason: str = ""):
     # людей не знает, он знает адреса.
     try:
         exempt_by_uuid = await db.get_all_exempt()
-    except Exception:
-        exempt_by_uuid = {}
+    except Exception as e:
+        return False, f"не удалось прочитать персональные исключения: {e}"
     except_clients = {}
     for uuid_val, cats in exempt_by_uuid.items():
         for ip in ips.get(uuid_val, []):

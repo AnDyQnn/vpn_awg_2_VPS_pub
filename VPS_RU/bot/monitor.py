@@ -511,8 +511,11 @@ async def alert_loop(app):
                     # и заморозка обходилась бы старым конфигом.
                     try:
                         async with api_session() as kill_session:
-                            await kill_session.post(f"{WG_API_URL}/kill_ghost", json={"public_key": pubkey, "purge_config": is_ghost or retired}, timeout=5)
-                    except Exception: pass
+                            async with kill_session.post(f"{WG_API_URL}/kill_ghost", json={"public_key": pubkey, "purge_config": is_ghost or retired}, timeout=5) as response:
+                                response.raise_for_status()
+                    except Exception as e:
+                        print(f"Не удалось подтвердить снятие пира: {e}")
+                        continue
                     
                     if endpoint and endpoint != "(none)":
                         if is_ghost:
@@ -559,7 +562,8 @@ async def alert_loop(app):
                             if len(events) >= FLAP_MIN_JUMPS and distinct_ips <= FLAP_MAX_DISTINCT:
                                 try:
                                     async with api_session() as session:
-                                        await session.post(f"{WG_API_URL}/peers/{uuid_val}/pause")
+                                        async with session.post(f"{WG_API_URL}/peers/{uuid_val}/pause") as response:
+                                            response.raise_for_status()
                                 except Exception: pass
                                 
                                 await db.execute("UPDATE users SET is_active=FALSE WHERE uuid=$1", uuid_val)
@@ -737,7 +741,8 @@ async def _ask_owner(app, uuid_val, reason, last_handshake=None, was_expires_at=
 
     try:
         async with api_session() as session:
-            await session.post(f"{WG_API_URL}/peers/{uuid_val}/pause")
+            async with session.post(f"{WG_API_URL}/peers/{uuid_val}/pause") as response:
+                response.raise_for_status()
     except Exception:
         pass
     await db.execute("UPDATE users SET is_active=FALSE WHERE uuid=$1", uuid_val)
@@ -928,6 +933,7 @@ async def retire_watch_loop(app):
             pending = await db.get_pending_retire()
             if pending:
                 handshakes, endpoints = {}, {}
+                inventory_ok = False
                 async with api_session() as session:
                     async with session.get(f"{WG_API_URL}/peers", timeout=10) as r:
                         if r.status == 200:
@@ -935,13 +941,23 @@ async def retire_watch_loop(app):
                                 handshakes[p.get("uuid")] = int(p.get("latest_handshake") or 0)
                                 ep = p.get("endpoint") or ""
                                 endpoints[p.get("uuid")] = "" if ep == "(none)" else ep.split(":")[0]
+                            inventory_ok = True
 
                 now = datetime.utcnow()
                 for row in pending:
                     old_uuid, new_uuid = row["old_uuid"], row["new_uuid"]
                     name = row["name"] or old_uuid[:8]
 
-                    if handshakes.get(new_uuid, 0) > 0 and not row["first_handshake_at"]:
+                    hs = handshakes.get(new_uuid, 0)
+                    fresh = 0 < hs and 0 <= time.time() - hs < 180
+                    if not inventory_ok:
+                        continue
+                    if row["first_handshake_at"] and not fresh:
+                        # Старый пир оставить, новый больше не на связи.
+                        await db.reset_retire_handshake(old_uuid)
+                        continue
+
+                    if fresh and not row["first_handshake_at"]:
                         await db.mark_retire_handshake(old_uuid)
                         await db.log_event(
                             "Client Regen",
@@ -961,13 +977,15 @@ async def retire_watch_loop(app):
                         continue
 
                     first = row["first_handshake_at"]
-                    if first and (now - first).total_seconds() >= RETIRE_CONFIRM_MINUTES * 60:
+                    if first and fresh and (now - first).total_seconds() >= RETIRE_CONFIRM_MINUTES * 60:
                         from wireguard_manager import delete_peer
                         try:
                             await delete_peer(old_uuid, name, purge_files=False)
                         except Exception as e:
                             print(f"Снятие старого ключа {name}: {e}")
-                        await db.execute("DELETE FROM users WHERE uuid=$1", old_uuid)
+                            continue  # повторим в следующем штатном цикле
+                        if not str(old_uuid).startswith("retired-"):
+                            await db.execute("DELETE FROM users WHERE uuid=$1", old_uuid)
                         await db.drop_pending_retire(old_uuid)
                         await db.log_event(
                             "Client Regen",
@@ -1152,7 +1170,8 @@ async def auto_reboot_loop(app):
                     await db.set_setting("last_auto_reboot_de", today_str)
                     try:
                         async with api_session() as session:
-                            await session.post(f"{DE_AGENT_URL}/host/reboot", timeout=5)
+                            async with session.post(f"{DE_AGENT_URL}/host/reboot", timeout=5) as response:
+                                response.raise_for_status()
                         await db.log_event("System", "Weekly DE auto-reboot triggered.")
                         if ADMIN_ID:
                             await notify_admin(app, text="🔄 **Плановый ребут DE** (Германия) — применяю накопившиеся обновления.", parse_mode="Markdown")
@@ -1336,7 +1355,8 @@ async def auto_update_check_loop(app):
                     # DE — командой по туннелю (не критично, если агент не ответил)
                     try:
                         async with api_session() as session:
-                            await session.post(f"{DE_AGENT_URL}/host/update", timeout=5)
+                            async with session.post(f"{DE_AGENT_URL}/host/update", timeout=5) as response:
+                                response.raise_for_status()
                     except Exception:
                         pass
                     # оповещаем пользователей и запускаем RU (deploy.sh сам сделает бэкап+откат)

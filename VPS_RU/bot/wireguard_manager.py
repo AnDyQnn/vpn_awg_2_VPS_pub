@@ -2,6 +2,7 @@ import os
 import qrcode
 import aiohttp
 import json
+import tempfile
 from pathlib import Path
 from database import db
 from utils import WG_API_URL, api_session
@@ -22,6 +23,8 @@ async def backup_wg_config():
 
 async def create_peer(name: str, dns_type: str = "classic", bypass_cidrs=None,
                       uid: str = None):
+    if not name or Path(name).name != name or any(c in name for c in "/\\\r\n\x00"):
+        raise ValueError("Недопустимое имя файла ключа")
     payload = {"name": name, "dns_type": dns_type}
     if bypass_cidrs:
         payload["bypass_cidrs"] = list(bypass_cidrs)
@@ -44,10 +47,32 @@ async def create_peer(name: str, dns_type: str = "classic", bypass_cidrs=None,
     conf_path = CONFIGS_DIR / f"{name}.conf"
     qr_path = CONFIGS_DIR / f"{name}.png"
     
-    with open(conf_path, "w") as f: f.write(config_full)
-    # ECC=L даёт максимум вместимости: split-tunnel конфиг крупнее (исключения в
-    # AllowedIPs), и при ECC=M он может не влезть в сканируемый QR.
-    qrcode.make(config_full, error_correction=qrcode.constants.ERROR_CORRECT_L).save(qr_path)
+    # Подписка читает файл одновременно с перевыпуском. Сначала подготовить обе
+    # части полностью, затем заменять файлы (без окна пустого/обрезанного .conf).
+    tmp_conf = tmp_qr = None
+    try:
+        with tempfile.NamedTemporaryFile(mode="w", encoding="utf-8", dir=CONFIGS_DIR,
+                                         prefix=".peer-", delete=False) as f:
+            tmp_conf = Path(f.name)
+            f.write(config_full)
+        with tempfile.NamedTemporaryFile(dir=CONFIGS_DIR, prefix=".peer-", delete=False) as f:
+            tmp_qr = Path(f.name)
+        qrcode.make(config_full, error_correction=qrcode.constants.ERROR_CORRECT_L).save(tmp_qr, format="PNG")
+        os.replace(tmp_qr, qr_path)
+        os.replace(tmp_conf, conf_path)
+    except Exception:
+        # Не оставляем на узле пир, чей конфиг не удалось создать.
+        try:
+            async with api_session() as session:
+                async with session.delete(f"{WG_API_URL}/peers/{uid}") as response:
+                    response.raise_for_status()
+        except Exception as cleanup:
+            print(f"Не удалось убрать невыпущенный пир: {cleanup}")
+        raise
+    finally:
+        for path in (tmp_conf, tmp_qr):
+            if path is not None:
+                path.unlink(missing_ok=True)
     
     await backup_wg_config()
     

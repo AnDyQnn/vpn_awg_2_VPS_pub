@@ -3,6 +3,8 @@ import os
 import subprocess
 import psutil
 import tarfile
+import threading
+from functools import wraps
 from fastapi import FastAPI, HTTPException, Depends, Request
 from fastapi.responses import FileResponse
 from pydantic import BaseModel
@@ -65,6 +67,31 @@ FLAGS_DIR = "/volumes/flags"
 os.makedirs(CONF_DIR, exist_ok=True)
 os.makedirs(FLAGS_DIR, exist_ok=True)
 
+_config_lock = threading.RLock()
+
+
+def _config_locked(fn):
+    @wraps(fn)
+    def locked(*args, **kwargs):
+        with _config_lock:
+            return fn(*args, **kwargs)
+    return locked
+
+
+def _write_config(path, content):
+    import tempfile
+    fd, temp = tempfile.mkstemp(prefix=".wg0-", dir=os.path.dirname(path))
+    try:
+        with os.fdopen(fd, "w") as f:
+            f.write(content)
+            f.flush()
+            os.fsync(f.fileno())
+        os.replace(temp, path)
+    finally:
+        if os.path.exists(temp):
+            os.unlink(temp)
+
+
 class ConfigData(BaseModel):
     config_text: str
 
@@ -78,13 +105,13 @@ def run_cmd(cmd):
 # ----------------- УПРАВЛЕНИЕ WIREGUARD -----------------
 
 @app.post("/api/wg/config")
+@_config_locked
 def update_wg_config(data: ConfigData):
     try:
         # ВАЖНО: Удаляем строку DNS, чтобы wg-quick не крашился в Docker (где нет resolvconf)
         cleaned_config = "\n".join([line for line in data.config_text.splitlines() if not line.strip().startswith("DNS")])
         
-        with open(CONF_FILE, "w") as f:
-            f.write(cleaned_config)
+        _write_config(CONF_FILE, cleaned_config + "\n")
         return {"status": "success", "message": "Config saved"}
     except Exception as e:
         raise HTTPException(status_code=500, detail=str(e))
@@ -145,6 +172,7 @@ def _rewrite_server(text, server_pubkey, port, obfuscation):
 
 
 @app.post("/api/wg/server")
+@_config_locked
 def update_server(data: ServerChange):
     """Переводит агента на новый ключ и порт мастера."""
     try:
@@ -154,17 +182,25 @@ def update_server(data: ServerChange):
             current = f.read()
         # Копия ДО правки: если новый интерфейс мастера не заработает, агент
         # должен уметь вернуться, а не остаться отрезанным.
-        with open(CONF_FILE + ".bak", "w") as f:
-            f.write(current)
-        with open(CONF_FILE, "w") as f:
-            f.write(_rewrite_server(current, data.server_pubkey, data.port,
-                                    data.obfuscation or {}))
-        return reload_wg()
+        _write_config(CONF_FILE + ".bak", current)
+        _write_config(CONF_FILE, _rewrite_server(current, data.server_pubkey, data.port,
+                                                  data.obfuscation or {}))
+        try:
+            return reload_wg()
+        except Exception as original:
+            # Existing backup is also the immediate rollback on a failing reload.
+            _write_config(CONF_FILE, current)
+            try:
+                reload_wg()
+            except Exception as recovery:
+                raise RuntimeError(f"DE rollback failed: {recovery}") from original
+            raise RuntimeError("DE reload failed; previous config restored") from original
     except Exception as e:
         raise HTTPException(status_code=500, detail=str(e))
 
 
 @app.post("/api/wg/rollback")
+@_config_locked
 def rollback_server():
     """Возврат к прошлому конфигу — на случай неудачного переезда."""
     try:
@@ -172,16 +208,22 @@ def rollback_server():
             raise Exception("копии конфига нет")
         with open(CONF_FILE + ".bak") as f:
             prev = f.read()
-        with open(CONF_FILE, "w") as f:
-            f.write(prev)
+        _write_config(CONF_FILE, prev)
         return reload_wg()
     except Exception as e:
         raise HTTPException(status_code=500, detail=str(e))
 
 
 @app.post("/api/wg/reload")
+@_config_locked
 def reload_wg():
     try:
+        # Старые сборки могли заменить симлинк обычным файлом через sed -i.
+        # Возвращаем ссылку на единственный канонический конфиг перед reload.
+        if not os.path.exists(CONF_FILE):
+            raise Exception("wg0.conf not found. Upload it first.")
+        os.makedirs("/etc/wireguard", exist_ok=True)
+        subprocess.run(["ln", "-sf", CONF_FILE, "/etc/wireguard/wg0.conf"], check=True)
         # Мягко гасим старый интерфейс
         subprocess.run("wg-quick down wg0", shell=True, stderr=subprocess.DEVNULL)
         subprocess.run("ip link delete wg0", shell=True, stderr=subprocess.DEVNULL)
@@ -193,7 +235,7 @@ def reload_wg():
         run_cmd("wg-quick up wg0")
         
         # Включаем NAT (Маскарадинг) для выпуска трафика из туннеля в интернет Германии
-        run_cmd("iptables -t nat -A POSTROUTING -o eth0 -j MASQUERADE")
+        run_cmd("iptables -t nat -C POSTROUTING -o eth0 -j MASQUERADE 2>/dev/null || iptables -t nat -A POSTROUTING -o eth0 -j MASQUERADE")
 
         # MSS clamping: туннель wg0 имеет MTU 1280. Подрезаем MSS в TCP-рукопожатии под
         # реальный PMTU, чтобы полноразмерные пакеты из интернета Германии не терялись на

@@ -1,0 +1,39 @@
+name: VPN regression CI
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+  workflow_dispatch:
+permissions:
+  contents: read
+concurrency:
+  group: vpn-ci-${{ github.ref }}
+  cancel-in-progress: true
+jobs:
+  regression:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Syntax
+        run: |
+          python3 -m compileall -q VPS_RU/bot VPS_RU/ru_wg_api VPS_DE/de_agent_api tests
+          sh -n tests/run.sh
+          bash -n VPS_DE/de_agent_api/run_api.sh
+      - name: Bot regression
+        run: |
+          sh tests/run.sh bot audit_regressions_test.py clashsub_test.py regen_notify_test.py reissue_keeps_person_test.py retired_not_ghost_test.py roles_names_test.py filter_allow_test.py error_handler_test.py
+      - name: RU node regression
+        run: |
+          sh tests/run.sh node audit_regressions_test.py acl_fw_test.py reject_test.py dns_tcp_upstream_test.py
+      - name: DE node regression
+        run: |
+          sh tests/run.sh de audit_de_regressions_test.py de_api_test.py de_health_test.sh
+      - name: Bot and node contract
+        run: sh tests/run.sh contract
+      - name: Both nodes and mihomo
+        run: |
+          python3 tests/contract/pair_smoke.py vpn-wg-test vpn-de-test vpn-bot-test metacubex/mihomo@sha256:7f176a7a6d3f7b6a96aef3c3c811962c58e95e2508f30f6d5fc4a1d9f5936c40

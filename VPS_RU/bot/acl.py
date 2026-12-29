@@ -16,7 +16,7 @@
 список «кому куда можно» и раскладывает его в правила файрвола.
 """
 from database import db
-from utils import WG_API_URL, api_session
+from utils import WG_API_URL, api_session, peer_person_uuid
 
 
 # Подсеть туннеля: всё, что вне её, адресом пира не является.
@@ -31,7 +31,7 @@ async def peer_ip_map():
         async with api_session() as session:
             async with session.get(f"{WG_API_URL}/peers", timeout=5) as resp:
                 if resp.status != 200:
-                    return mapping
+                    raise RuntimeError(f"peer inventory HTTP {resp.status}")
                 for p in await resp.json():
                     ip = (p.get("allowed_ips") or "").split("/")[0].strip()
                     # Адрес пира — только то, что внутри туннеля. У выходного
@@ -41,17 +41,21 @@ async def peer_ip_map():
                     if p.get("uuid") and ip.startswith(TUNNEL_PREFIX):
                         mapping[p["uuid"]] = ip
     except Exception as e:
-        print(f"ACL: не удалось получить адреса пиров: {e}")
+        raise RuntimeError(f"ACL: не удалось получить адреса пиров: {e}") from e
     return mapping
 
 
 async def peer_addr_map():
     """uuid → все адреса человека в туннеле.
 
-    Сейчас адрес у человека один — его пир AmneziaWG. Списком, а не строкой,
-    потому что правила и фильтры по-прежнему пишутся на каждый адрес, и если
-    способов подключения снова станет больше, менять придётся только здесь."""
-    return {uuid_val: [ip] for uuid_val, ip in (await peer_ip_map()).items()}
+    При перевыпуске одновременно живут старый и новый адреса одного человека.
+    Ограничения должны сохраняться на обоих."""
+    mapping = {}
+    for uuid_val, ip in (await peer_ip_map()).items():
+        person = peer_person_uuid(uuid_val)
+        if ip not in mapping.setdefault(person, []):
+            mapping[person].append(ip)
+    return mapping
 
 
 def _dedupe(grants):

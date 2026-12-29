@@ -111,6 +111,13 @@ async def main():
     prof = cs.build_profile('a"b\\c', weird, [], "vpn")
     assert prof.startswith('# Профиль VPN: a"b\\c')
     print("ок")
+    named = cs.parse_conf(CONF.replace("203.0.113.10:51820", "node.example.ru:51820"))
+    domain_body = cs.build_profile(NAME, named, [], "example.ru", self_host="node.example.ru")
+    assert "DOMAIN,node.example.ru,DIRECT" in domain_body
+    assert 'proxy-server-nameserver:\n    - system' in domain_body
+    assert '"node.example.ru": system' in domain_body
+    assert "persistent-keepalive: 25" in domain_body
+    print("домен узла: DNS bootstrap и маршрут обновления; keepalive сохранён: ок")
 
     print("\n=== адрес подписки ===")
     tok = await db.sub_token(UID)

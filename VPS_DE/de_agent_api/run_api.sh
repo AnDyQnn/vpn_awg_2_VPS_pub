@@ -14,7 +14,7 @@ if [ -f "/etc/wireguard/wg0.conf" ]; then
     echo " Setting up wg0 interface..."
     
     # Страховка: зачищаем DNS-строку, если она туда как-то попала
-    sed -i '/^DNS/d' /etc/wireguard/wg0.conf
+    sed -i '/^DNS/d' /etc/amnezia/amneziawg/wg0.conf
     # В файле закрытый ключ туннеля — читать его только root. Был 644:
     # wg-quick ругался «world accessible», а на хосте ключ видел любой.
     chmod 600 /etc/wireguard/wg0.conf /etc/amnezia/amneziawg/wg0.conf 2>/dev/null || true
@@ -26,7 +26,8 @@ if [ -f "/etc/wireguard/wg0.conf" ]; then
     wg-quick up wg0 || echo "⚠️ Warning: Could not start wg0 automatically"
 
     # Настраиваем маскарад
-    iptables -t nat -A POSTROUTING -o eth0 -j MASQUERADE || true
+    iptables -t nat -C POSTROUTING -o eth0 -j MASQUERADE 2>/dev/null \
+        || iptables -t nat -A POSTROUTING -o eth0 -j MASQUERADE || true
 
     # MSS clamping (фикс «интернет тупит» на крупных пакетах): туннель wg0 имеет MTU 1280.
     # Подрезаем MSS в TCP-рукопожатии под реальный PMTU, чтобы полноразмерные пакеты из
