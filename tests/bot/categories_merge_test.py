@@ -25,6 +25,7 @@ async def main():
     await db.set_setting("filters_common", "adult,ransomware,tracking")
 
     print("=== бот запускается после обновления ===")
+    await db.close()            # настоящий перезапуск, а не повторный вызов connect
     await db.connect()          # миграции — при подключении, как при старте бота
     got = await db.get_all_filters()
     print(" ", {k: v for k, v in got.items() if k.startswith("cm-")})
@@ -36,6 +37,7 @@ async def main():
     print("личные, исключения и общие — переведены, повторов нет: ок")
 
     print("\n=== повторный запуск ничего не портит ===")
+    await db.close()
     await db.connect()
     assert sorted((await db.get_all_filters())["cm-1"]) == ["malware"]
     assert await db.get_common_filters() == ["ads", "adult", "malware"]

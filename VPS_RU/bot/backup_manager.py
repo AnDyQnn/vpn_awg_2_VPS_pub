@@ -1,4 +1,9 @@
 import os
+import asyncio
+import tempfile
+import threading
+import uuid
+from urllib.parse import urlsplit, urlunsplit
 import hashlib
 import shutil
 import subprocess
@@ -27,6 +32,8 @@ BACKUP_PASSWORD = os.getenv("BACKUP_PASSWORD", "").strip()
 # Telegram сообщение редактировалось на месте. Испортился архив — откатываться некуда.
 KEEP_DAILY = 7          # ежедневные за неделю
 KEEP_WEEKLY = 4         # воскресные за месяц
+_backup_lock = threading.Lock()
+_restore_lock = asyncio.Lock()
 MIN_ARCHIVE_BYTES = 2048   # меньше — значит собралось что-то пустое
 
 
@@ -45,7 +52,7 @@ def _encrypt(src: Path) -> Path:
     """
     dst = Path(str(src) + ".gpg")
     proc = subprocess.run(
-        ["gpg", "--batch", "--yes", "--symmetric", "--cipher-algo", "AES256",
+        ["gpg", "--batch", "--yes", "--pinentry-mode", "loopback", "--symmetric", "--cipher-algo", "AES256",
          "--passphrase-fd", "0", "-o", str(dst), str(src)],
         input=BACKUP_PASSWORD.encode(), capture_output=True)
     if proc.returncode != 0:
@@ -54,37 +61,52 @@ def _encrypt(src: Path) -> Path:
     return dst
 
 
-def _decrypt(src: Path) -> Path:
-    dst = BACKUP_DIR / "restore_plain.tar.gz"
+def _decrypt(src: Path, dst: Path) -> Path:
     proc = subprocess.run(
-        ["gpg", "--batch", "--yes", "--passphrase-fd", "0", "-o", str(dst), "-d", str(src)],
+        ["gpg", "--batch", "--yes", "--pinentry-mode", "loopback", "--passphrase-fd", "0", "-o", str(dst), "-d", str(src)],
         input=BACKUP_PASSWORD.encode(), capture_output=True)
     if proc.returncode != 0:
         raise RuntimeError("Не удалось расшифровать архив — не тот пароль?")
     return dst
 
 
+def _archive_members(tar):
+    """Only our data directories and exact database dump; no links or special files."""
+    members = tar.getmembers()
+    seen = set()
+    for member in members:
+        name = member.name.rstrip("/")
+        bits = name.split("/")
+        if not name or any(bit in ("", ".", "..") for bit in bits) or name in seen:
+            raise ValueError("Недопустимый путь или повтор в архиве")
+        seen.add(name)
+        allowed = bits[0] in ("wireguard", "configs") or name in ("backups", "backups/db_dump.sql")
+        if not allowed or not (member.isfile() or member.isdir()):
+            raise ValueError("Архив содержит недопустимый файл или ссылку")
+        if name in ("wireguard", "configs", "backups") and not member.isdir():
+            raise ValueError("Недопустимый каталог в архиве")
+        if name == "backups/db_dump.sql" and (not member.isfile() or member.size == 0):
+            raise ValueError("Дамп базы отсутствует или пуст")
+    if "backups/db_dump.sql" not in seen:
+        raise ValueError("В архиве нет дампа базы")
+    return members
+
+
+def _check_plain(path):
+    with tarfile.open(path, "r:gz") as tar:
+        return len(_archive_members(tar))
+
+
 def verify_archive(path: Path) -> tuple:
-    """Проверка, что архив вообще читается. Раньше не проверялось ничего: могла
-    накопиться неделя битых копий, и узнал бы ты об этом в худший момент."""
+    """Check the actual decrypted tar structure, not merely the GPG packet."""
     try:
         if path.stat().st_size < MIN_ARCHIVE_BYTES:
             return False, f"архив подозрительно мал ({path.stat().st_size} байт)"
         if path.suffix == ".gpg":
-            # Зашифрованный архив проверяем расшифровкой в память: без пароля gpg не
-            # может даже перечислить содержимое, а «файл на месте и не пустой» —
-            # это не проверка. Заодно убеждаемся, что пароль к архиву подходит.
-            proc = subprocess.run(
-                ["gpg", "--batch", "--passphrase-fd", "0", "--list-packets", str(path)],
-                input=BACKUP_PASSWORD.encode(), capture_output=True)
-            if proc.returncode != 0:
-                return False, "не открывается текущим паролем или повреждён"
-            return True, "ок, расшифровывается"
-        with tarfile.open(path, "r:gz") as tar:
-            names = tar.getnames()
-        if not any(n.endswith("db_dump.sql") for n in names):
-            return False, "в архиве нет дампа базы"
-        return True, f"ок, файлов внутри: {len(names)}"
+            with tempfile.TemporaryDirectory(prefix="verify-", dir=BACKUP_DIR) as directory:
+                count = _check_plain(_decrypt(path, Path(directory) / "plain.tar.gz"))
+            return True, f"ок, расшифровывается; файлов внутри: {count}"
+        return True, f"ок, файлов внутри: {_check_plain(path)}"
     except Exception as e:
         return False, f"не читается: {e}"
 
@@ -112,54 +134,48 @@ def _rotate():
     return len(keep), removed
 
 
-def create_backup():
-    """Собирает архив, проверяет его, шифрует (если задан пароль) и чистит старые."""
-    timestamp = get_moscow_now().strftime("%Y%m%d_%H%M%S")
-    plain = BACKUP_DIR / f"backup_{timestamp}.tar.gz"
-    db_dump = BACKUP_DIR / "db_dump.sql"
-
-    try:
-        if db_dump.exists():
-            db_dump.unlink()
-        subprocess.run(f"pg_dump --clean --if-exists -O -x '{DB_URL}' > {db_dump}",
-                       shell=True, check=True)
-        # Кэш списков фильтрации в архив НЕ идёт, и это не экономия ради
-        # экономии. Там лежат публичные списки доменов — на живом узле это
-        # двадцать шесть мегабайт в одной только категории «для взрослых», и
-        # каждый архив таскал их с собой. Восстанавливать их бессмысленно:
-        # узел скачивает списки сам при старте контейнера и дальше раз в
-        # двенадцать часов, так что после восстановления они появятся всё
-        # равно — но уже сегодняшние, а не из архива недельной давности.
-        #
-        # Всё остальное из wireguard остаётся: ключ сервера, конфигурации
-        # пиров, раскладка имён, правила доступа — это не скачаешь ниоткуда.
-        subprocess.run(
-            f"tar -czf {plain} --exclude='wireguard/cache' "
-            f"-C /volumes wireguard configs backups/db_dump.sql",
-            shell=True, check=True)
-
+def create_backup(*, safety=False):
+    """Build in an isolated directory and publish only a complete archive."""
+    with _backup_lock, tempfile.TemporaryDirectory(prefix="build-", dir=BACKUP_DIR) as directory:
+        work = Path(directory)
+        timestamp = get_moscow_now().strftime("%Y%m%d_%H%M%S_%f")
+        prefix = "before_restore" if safety else "backup"
+        plain = work / f"{prefix}_{timestamp}.tar.gz"
+        (work / "backups").mkdir()
+        db_dump = work / "backups" / "db_dump.sql"
+        with db_dump.open("wb") as stream:
+            subprocess.run(["pg_dump", "--clean", "--if-exists", "-O", "-x", DB_URL],
+                           stdout=stream, check=True)
+        subprocess.run(["tar", "-czf", str(plain), "--exclude=wireguard/cache",
+                        "-C", "/volumes", "wireguard", "configs",
+                        "-C", str(work), "backups/db_dump.sql"], check=True)
         ok, why = verify_archive(plain)
         if not ok:
-            plain.unlink(missing_ok=True)
             raise RuntimeError(f"Архив не прошёл проверку: {why}")
-
         final = _encrypt(plain) if BACKUP_PASSWORD else plain
-
-        # свежая копия — под привычным именем, а история — в отдельной папке
+        archive = ARCHIVE_DIR / final.name.replace(".tar", f"_{password_tag()}.tar")
+        final.chmod(0o600)
+        os.replace(final, archive)
+        if safety:
+            return str(archive)
         latest = Path(str(BACKUP_FILE) + (".gpg" if BACKUP_PASSWORD else ""))
+        candidate = work / latest.name
+        shutil.copyfile(archive, candidate)
+        candidate.chmod(0o600)
+        os.replace(candidate, latest)
+        # Keep previous valid latest until the replacement exists.
         for old in BACKUP_DIR.glob("backup_latest.tar.gz*"):
-            old.unlink(missing_ok=True)
-        shutil.copy(final, latest)
-        shutil.move(str(final), ARCHIVE_DIR / f"{final.name.replace('.tar', f'_{password_tag()}.tar')}")
-
-        db_dump.unlink(missing_ok=True)
+            if old != latest:
+                old.unlink(missing_ok=True)
         _rotate()
         return str(latest)
-    except Exception as e:
-        print(f"❌ Бэкап не собрался: {e}")
-        db_dump.unlink(missing_ok=True)
-        plain.unlink(missing_ok=True)
-        raise
+
+
+async def create_backup_async():
+    # An automatic/manual backup must not take a mixed snapshot while files and
+    # SQL are being restored. The safety snapshot is created inside restore itself.
+    async with _restore_lock:
+        return await asyncio.to_thread(create_backup)
 
 
 def list_backups():
@@ -193,91 +209,160 @@ async def fetch_de_backup(de_url: str, timeout: int = 20):
     return str(dst)
 
 
+def _db_url_for(name):
+    parts = urlsplit(DB_URL)
+    return urlunsplit((parts.scheme, parts.netloc, "/" + name, parts.query, parts.fragment))
+
+
+def _psql(url, *args, **kwargs):
+    return subprocess.run(["psql", "-X", "-v", "ON_ERROR_STOP=1", url, *args],
+                          check=True, capture_output=True, **kwargs)
+
+
+def _probe_dump(dump):
+    """Restore into a uniquely named disposable database and require SQL success."""
+    probe = "vpn_restore_" + uuid.uuid4().hex
+    admin = _db_url_for("postgres")
+    created = False
+    try:
+        _psql(admin, "-c", f"CREATE DATABASE {probe}")
+        created = True
+        _psql(_db_url_for(probe), "--single-transaction", "-f", str(dump))
+        users = _psql(_db_url_for(probe), "-At", "-c", "SELECT COUNT(*) FROM users",
+                      text=True).stdout.strip()
+        return users
+    finally:
+        if created:
+            _psql(admin, "-c", f"DROP DATABASE {probe}")
+
+
+def _compatible_dump(dump):
+    # Existing archives may have been produced by pg_dump 17 from PostgreSQL 15.
+    # This one session SET did not exist before 17. Remove it only from the
+    # pg_dump prologue, never from row data or arbitrary SQL further in the file.
+    version = int(_psql(DB_URL, "-At", "-c", "SHOW server_version_num",
+                        text=True).stdout.strip())
+    if version >= 170000:
+        return
+    candidate = dump.with_name("compatible.sql")
+    removed = False
+    with dump.open("rb") as src, candidate.open("wb") as dst:
+        for _ in range(64):
+            line = src.readline()
+            if not line:
+                break
+            if line.strip() == b"SET transaction_timeout = 0;":
+                removed = True
+                continue
+            dst.write(line)
+            if line.startswith((b"-- Name:", b"CREATE ", b"ALTER ", b"COPY ", b"INSERT ", b"DROP ")):
+                break
+        shutil.copyfileobj(src, dst)
+    if removed:
+        os.replace(candidate, dump)
+    else:
+        candidate.unlink()
+
+
+def _stage_archive(target, directory):
+    work = _decrypt(target, directory / "plain.tar.gz") if target.suffix == ".gpg" else target
+    staged = directory / "data"
+    staged.mkdir()
+    with tarfile.open(work, "r:gz") as tar:
+        members = _archive_members(tar)
+        tar.extractall(staged, members=members, filter="data")
+    _compatible_dump(staged / "backups/db_dump.sql")
+    return staged
+
+
 async def test_restore(sample: Path = None):
-    """Пробное восстановление дампа в отдельную базу. Архив, который читается,
-    ещё не значит архив, из которого можно подняться."""
     target = sample or Path(str(BACKUP_FILE) + (".gpg" if BACKUP_PASSWORD else ""))
     if not target.exists():
         return False, "нет свежего архива"
-
-    work = _decrypt(target) if target.suffix == ".gpg" else target
-    tmp_dir = BACKUP_DIR / "verify"
-    shutil.rmtree(tmp_dir, ignore_errors=True)
-    tmp_dir.mkdir(parents=True, exist_ok=True)
     try:
-        subprocess.run(f"tar -xzf {work} -C {tmp_dir} backups/db_dump.sql",
-                       shell=True, check=True)
-        dump = tmp_dir / "backups" / "db_dump.sql"
-        probe = "vpn_restore_probe"
-        base_url = DB_URL.rsplit("/", 1)[0]
-        subprocess.run(f"psql '{base_url}/postgres' -c 'DROP DATABASE IF EXISTS {probe}'",
-                       shell=True, check=True, capture_output=True)
-        subprocess.run(f"psql '{base_url}/postgres' -c 'CREATE DATABASE {probe}'",
-                       shell=True, check=True, capture_output=True)
-        r = subprocess.run(f"psql '{base_url}/{probe}' < {dump}",
-                           shell=True, capture_output=True)
-        users = subprocess.run(
-            f"psql '{base_url}/{probe}' -t -c 'SELECT COUNT(*) FROM users'",
-            shell=True, capture_output=True, text=True).stdout.strip()
-        subprocess.run(f"psql '{base_url}/postgres' -c 'DROP DATABASE IF EXISTS {probe}'",
-                       shell=True, capture_output=True)
-        if r.returncode != 0:
-            return False, "дамп не накатывается"
-        return True, f"дамп восстановился, пользователей в копии: {users or '?'}"
-    except Exception as e:
-        return False, f"проверка не удалась: {e}"
-    finally:
-        shutil.rmtree(tmp_dir, ignore_errors=True)
-        if work != target:
-            Path(work).unlink(missing_ok=True)
+        with tempfile.TemporaryDirectory(prefix="probe-", dir=BACKUP_DIR) as directory:
+            staged = await asyncio.to_thread(_stage_archive, target, Path(directory))
+            users = await asyncio.to_thread(_probe_dump, staged / "backups/db_dump.sql")
+        return True, f"дамп восстановился, пользователей в копии: {users}"
+    except Exception:
+        return False, "архив не читается или дамп не восстанавливается"
 
 
 async def restore_backup(path: str):
-    """Восстановление. Перед накатом делаем снимок текущего состояния: раньше
-    распаковка шла поверх живых томов, и падение на середине оставляло систему
-    в смешанном состоянии без пути назад."""
+    """Preflight the archive and SQL before touching the live directories/database."""
     src = Path(path)
-    print(f"♻️ Восстановление из {src.name}…")
-
-    safety = None
-    try:
-        safety = ARCHIVE_DIR / f"before_restore_{get_moscow_now().strftime('%Y%m%d_%H%M%S')}.tar.gz"
-        subprocess.run(f"tar -czf {safety} --exclude='wireguard/cache' "
-                       f"-C /volumes wireguard configs",
-                       shell=True, check=True)
-        print(f"🛟 Снимок до восстановления: {safety.name}")
-    except Exception as e:
-        print(f"⚠️ Снимок до восстановления не сделан: {e}")
-
-    work = _decrypt(src) if src.suffix == ".gpg" else src
-    ok, why = verify_archive(work)
-    if not ok:
-        raise RuntimeError(f"Архив непригоден: {why}")
-
-    subprocess.run(f"tar -xzf {work} -C /volumes/ --overwrite", shell=True, check=True)
-
-    db_dump = BACKUP_DIR / "db_dump.sql"
-    if db_dump.exists():
-        print("♻️ Восстанавливаю базу…")
-        if db.pool:
-            await db.pool.close()
-            db.pool = None
-        try:
-            subprocess.run(f"psql '{DB_URL}' < {db_dump}", shell=True, check=True)
-        finally:
-            await db.connect()
-        db_dump.unlink()
-    else:
-        print("⚠️ В архиве не найден дамп базы.")
-
-    if work != src:
-        Path(work).unlink(missing_ok=True)
-
-    print("♻️ Перезагружаю интерфейсы WireGuard…")
-    try:
-        async with api_session() as session:
-            async with session.post(f"{WG_API_URL}/reload", timeout=10) as resp:
-                print("✅ WireGuard перезапущен." if resp.status == 200
-                      else f"❌ Ошибка перезапуска: {await resp.text()}")
-    except Exception as e:
-        print(f"❌ Панель недоступна при восстановлении: {e}")
+    async with _restore_lock:
+        with tempfile.TemporaryDirectory(prefix="restore-", dir=BACKUP_DIR) as directory:
+            staged = await asyncio.to_thread(_stage_archive, src, Path(directory))
+            dump = staged / "backups/db_dump.sql"
+            await asyncio.to_thread(_probe_dump, dump)
+            # Do not continue if a complete recovery copy cannot be created.
+            safety = await asyncio.to_thread(create_backup, safety=True)
+            print(f"🛟 Снимок до восстановления: {Path(safety).name}")
+            # Do not replace the root directories: they are bind-mounted by the node.
+            # Retain original overlay semantics; no deletion of unrelated files.
+            touched = []
+            rollback = Path(directory) / "rollback"
+            rollback.mkdir()
+            volumes = Path("/volumes")
+            def replace_file(source, dest):
+                with tempfile.NamedTemporaryFile(dir=dest.parent, delete=False) as tmp:
+                    candidate = Path(tmp.name)
+                try:
+                    shutil.copy2(source, candidate)
+                    os.replace(candidate, dest)
+                finally:
+                    candidate.unlink(missing_ok=True)
+            def apply_files():
+                for top in ("wireguard", "configs"):
+                    source = staged / top
+                    if not source.exists():
+                        continue
+                    for item in sorted(source.rglob("*"), key=lambda p: len(p.parts)):
+                        rel = item.relative_to(staged)
+                        dest = volumes / rel
+                        if dest.is_symlink() or any(parent.is_symlink() for parent in dest.parents if parent != volumes.parent):
+                            raise RuntimeError("Обнаружена ссылка в целевом каталоге")
+                        if item.is_dir():
+                            if not dest.exists():
+                                dest.mkdir()
+                                touched.append((dest, None, True))
+                            elif not dest.is_dir():
+                                raise RuntimeError("Конфликт пути при восстановлении")
+                            continue
+                        prior = None
+                        if dest.exists():
+                            if not dest.is_file():
+                                raise RuntimeError("Конфликт пути при восстановлении")
+                            prior = rollback / rel
+                            prior.parent.mkdir(parents=True, exist_ok=True)
+                            shutil.copy2(dest, prior)
+                        touched.append((dest, prior, False))
+                        replace_file(item, dest)
+            def rollback_files():
+                for dest, prior, is_dir in reversed(touched):
+                    if is_dir:
+                        dest.rmdir()
+                    elif prior is None:
+                        dest.unlink(missing_ok=True)
+                    else:
+                        replace_file(prior, dest)
+            try:
+                await asyncio.to_thread(apply_files)
+                await db.close()
+                await asyncio.to_thread(_psql, DB_URL, "--single-transaction", "-f", str(dump))
+            except Exception:
+                await asyncio.to_thread(rollback_files)
+                await db.connect()
+                raise
+            try:
+                await db.connect()
+                async with api_session() as session:
+                    async with session.post(f"{WG_API_URL}/reload", timeout=10) as resp:
+                        if resp.status != 200:
+                            raise RuntimeError(f"Узел вернул HTTP {resp.status}")
+            except Exception as e:
+                # The DB transaction has committed. Do not silently report success.
+                # Recovery point survives for an explicit retry/rollback by the owner.
+                raise RuntimeError(f"Данные восстановлены, но запуск не подтверждён; снимок: {Path(safety).name}") from e
+            print("✅ WireGuard перезапущен.")

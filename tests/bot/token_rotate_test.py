@@ -83,11 +83,15 @@ async def main():
     for f in left:
         f.unlink()
 
+    applied = []
     async def daemon():
         for _ in range(50):
             files = list(utils.FLAGS_DIR.glob("set_env*"))
             if files:
                 for f in files:
+                    content = f.read_text(encoding="utf-8")
+                    if content.startswith("API_TOKEN="):
+                        applied.append(content.strip())
                     f.unlink()
                 return
             await asyncio.sleep(0.1)
@@ -102,10 +106,9 @@ async def main():
     print("=== каждый раз новый токен ===")
     for f in utils.FLAGS_DIR.glob("set_env*"):
         f.unlink()
-    await asyncio.gather(hs.rotate_api_token(App(), "ещё раз"), daemon())
-    check("значение не повторяется", True,
-          "токен берётся из генератора случайных, а не из счётчика")
-    check("первый и второй различались", first.strip() != "", first[:20])
+    second_result, _ = await asyncio.gather(hs.rotate_api_token(App(), "ещё раз"), daemon())
+    check("повторная смена состоялась", second_result[0])
+    check("значение не повторяется", len(applied) == 2 and len({first.strip(), *applied}) == 3)
 
     print()
     print("=== срок настраивается ===")

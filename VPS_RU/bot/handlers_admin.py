@@ -1,6 +1,8 @@
 import os
 import asyncio
 import time
+import tempfile
+from pathlib import Path
 import json
 from datetime import timedelta, datetime
 import aiohttp
@@ -21,7 +23,7 @@ from ui import main_menu
 from database import db
 from monitor import get_dashboard, notify_admin
 from graphs import generate_vpn_graph
-from backup_manager import create_backup, restore_backup
+from backup_manager import create_backup_async, restore_backup
 
 async def backup_password_gate(context, chat_id, message_id=None) -> bool:
     """Показывает блокирующий экран, если пароль архива не задан.
@@ -227,7 +229,7 @@ async def backups_list_screen(update: Update, context: ContextTypes.DEFAULT_TYPE
 
 async def update_persistent_backup(context: ContextTypes.DEFAULT_TYPE, force_new: bool = False):
     try:
-        archive_path = await asyncio.to_thread(create_backup)
+        archive_path = await create_backup_async()
         if not os.path.exists(archive_path): 
             return False, "Файл архива не создан."
 
@@ -921,7 +923,7 @@ async def restore_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
     await stop_bg_tasks()
     deregister_menu(update.effective_chat.id)
     keyboard = [[InlineKeyboardButton("🔙 Отмена", callback_data="back_to_main")]]
-    await update.callback_query.edit_message_text("📤 **Отправьте боту файл резервной копии** `(.tar.gz)`", reply_markup=InlineKeyboardMarkup(keyboard), parse_mode=ParseMode.MARKDOWN)
+    await update.callback_query.edit_message_text("📤 **Отправьте боту файл резервной копии** `(.tar.gz или .tar.gz.gpg)`", reply_markup=InlineKeyboardMarkup(keyboard), parse_mode=ParseMode.MARKDOWN)
     context.user_data["state"] = "awaiting_restore_file"
     context.user_data["menu_msg_id"] = update.callback_query.message.message_id
 
@@ -936,11 +938,12 @@ async def restore_file_handler(update: Update, context: ContextTypes.DEFAULT_TYP
     await safe_delete(context, chat_id, user_msg_id)
 
     try:
-        if not update.message.document.file_name.endswith(".tar.gz"):
+        filename = update.message.document.file_name or ""
+        if not filename.endswith((".tar.gz", ".tar.gz.gpg")):
             if menu_id:
                 await context.bot.edit_message_text(
                     chat_id=chat_id, message_id=menu_id,
-                    text="❌ Нужен файл архива с расширением `.tar.gz`. "
+                    text="❌ Нужен файл архива `.tar.gz` или `.tar.gz.gpg`. "
                          "Пришлите его сообщением или вернитесь в меню.",
                     reply_markup=InlineKeyboardMarkup(
                         [[InlineKeyboardButton("🔙 Главное меню",
@@ -949,11 +952,12 @@ async def restore_file_handler(update: Update, context: ContextTypes.DEFAULT_TYP
             return
 
         file = await context.bot.get_file(update.message.document.file_id)
-        await file.download_to_drive("/tmp/restore.tar.gz")
-        
-        if menu_id: await context.bot.edit_message_text(chat_id=chat_id, message_id=menu_id, text="⏳ Архив загружен. Начинаю восстановление...")
-        
-        await restore_backup("/tmp/restore.tar.gz")
+        with tempfile.TemporaryDirectory(prefix="vpn-upload-") as directory:
+            suffix = ".tar.gz.gpg" if filename.endswith(".gpg") else ".tar.gz"
+            target = Path(directory) / ("restore" + suffix)
+            await file.download_to_drive(target)
+            if menu_id: await context.bot.edit_message_text(chat_id=chat_id, message_id=menu_id, text="⏳ Архив загружен. Начинаю восстановление...")
+            await restore_backup(str(target))
         
         context.user_data["state"] = None
         await db.log_event("System", "System restored from backup archive.")

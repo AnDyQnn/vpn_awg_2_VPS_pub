@@ -11,6 +11,7 @@ import os
 import subprocess
 import tempfile
 import threading
+import sys
 
 ok = True
 
@@ -79,5 +80,25 @@ run("%s/x.txt|%s/y.txt" % (base, base), force="1")
 txt = open(os.path.join(cache, "tcat.txt")).read()
 check("прошлый список на месте", "bd5.example" in txt)
 
+print("=== несколько источников: частичный отказ не урезает полный кэш")
+urls = "%s/a.txt %s/b.txt" % (base, base)
+run(urls, force="1")
+target = os.path.join(cache, "tcat.txt")
+before = open(target).read()
+check("оба списка на месте", "ad5.example" in before and "bd5.example" in before)
+os.rename(os.path.join(root, "b.txt"), os.path.join(root, "b.off"))
+run(urls, force="1")
+check("частичный отказ сохраняет полный кэш", open(target).read() == before)
+os.remove(target)
+os.remove(os.path.join(cache, "tcat.src"))
+run(urls, force="1")
+check("при первой загрузке доступный список работает", "ad5.example" in open(target).read())
+check("неполный кэш не считается свежим", not os.path.exists(os.path.join(cache, "tcat.src")))
+os.rename(os.path.join(root, "b.off"), os.path.join(root, "b.txt"))
+run(urls)
+check("после восстановления источника оба списка на месте",
+      "ad5.example" in open(target).read() and "bd5.example" in open(target).read())
+
 srv.shutdown()
 print("\nВСЁ ПРОШЛО" if ok else "\nЕСТЬ ПРОВАЛЫ")
+sys.exit(0 if ok else 1)

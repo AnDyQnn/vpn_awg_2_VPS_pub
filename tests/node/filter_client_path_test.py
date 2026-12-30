@@ -42,6 +42,7 @@ ns = {"subprocess": subprocess, "os": os, "json": json, "time": time, "re": re,
           "post": lambda self, *a, **k: (lambda f: f),
           "get": lambda self, *a, **k: (lambda f: f),
           "delete": lambda self, *a, **k: (lambda f: f)})()}
+ns["threading"] = __import__("threading")
 exec(compile(ast.Module(body=picked, type_ignores=[]), SRC, "exec"), ns)
 
 CONF = "/etc/amnezia/amneziawg"

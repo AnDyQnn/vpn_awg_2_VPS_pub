@@ -23,9 +23,16 @@ jobs:
           python3 -m compileall -q VPS_RU/bot VPS_RU/ru_wg_api VPS_DE/de_agent_api tests
           sh -n tests/run.sh
           bash -n VPS_DE/de_agent_api/run_api.sh
+      - name: Host maintenance tests (isolated Ubuntu)
+        run: |
+          for test in tests/scripts/*.sh; do
+            docker run --rm -v "$PWD:/r:ro" ubuntu:24.04 bash "/r/$test"
+          done
       - name: Bot regression
         run: |
-          sh tests/run.sh bot audit_regressions_test.py clashsub_test.py regen_notify_test.py reissue_keeps_person_test.py retired_not_ghost_test.py roles_names_test.py filter_allow_test.py error_handler_test.py
+          sh tests/run.sh bot
+      - name: Real encrypted backup and recovery
+        run: sh tests/run.sh backup
       - name: Host netfilter modules (Linux test runner)
         run: |
           test -d "/lib/modules/$(uname -r)"
@@ -33,10 +40,10 @@ jobs:
           sudo iptables-legacy -t nat -S >/dev/null
       - name: RU node regression
         run: |
-          sh tests/run.sh node audit_regressions_test.py acl_fw_test.py reject_test.py dns_tcp_upstream_test.py
+          sh tests/run.sh node
       - name: DE node regression
         run: |
-          sh tests/run.sh de audit_de_regressions_test.py de_api_test.py de_health_test.sh
+          sh tests/run.sh de
       - name: Bot and node contract
         run: sh tests/run.sh contract
       - name: Both nodes and mihomo

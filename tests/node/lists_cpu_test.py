@@ -53,6 +53,8 @@ def run(cats, force=False):
 print("=== свежий список не перекачивается ===")
 path = os.path.join(CACHE, "adult.txt")
 open(path, "w").write("0.0.0.0 fresh.example\n" * 300)
+# Source identity is part of cache freshness, as in a completed real download.
+open(os.path.join(CACHE, "adult.src"), "w").write(" ".join(dnsfilter.CATEGORIES["adult"]["urls"]))
 check("свежий: скачиваний нет", run("adult") == 0)
 old = time.time() - 13 * 3600
 os.utime(path, (old, old))
@@ -105,3 +107,4 @@ check("работает", h.blocked("10.13.13.7", "bet12345.example") == "gambli
 
 print()
 print("ВСЁ ПРОШЛО" if ok else "ЕСТЬ ПРОВАЛЫ")
+sys.exit(0 if ok else 1)

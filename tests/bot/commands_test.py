@@ -197,7 +197,9 @@ async def main():
         for t in list(B.state_data.get("bg_tasks", ())):
             t.cancel()
 
-    print("\nИТОГ:", "ВСЁ ПРОШЛО" if not FAIL else f"проблем {len(FAIL)}")
+    print("\n" + ("ВСЁ ПРОШЛО" if not FAIL else f"ИТОГ: проблем {len(FAIL)}"))
+    if FAIL:
+        raise SystemExit(1)
 
 
 asyncio.run(main())

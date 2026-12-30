@@ -92,7 +92,8 @@ async def _issue_new_config(context, chat_id, user, deliver: bool = True):
         else:
             print(f"Перевыпуск {name}: конфиг не доставлен — {err}")
             await context.bot.send_message(chat_id=chat_id,
-                text="Конфиг готов, но файл не доставлен. Скачайте его из карточки ключа; старый ключ пока работает.")
+                text="Конфиг готов, но файл не доставлен. Скачайте его из карточки ключа; старый ключ пока работает.",
+                reply_markup=exit_kb(("🔙 К ключу", f"client_key_manage_{new_uid}"), to_client=True))
 
     return old_uuid, name, new_uid
 

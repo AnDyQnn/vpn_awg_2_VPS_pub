@@ -18,7 +18,7 @@ from telegram.ext import ContextTypes
 
 import clashsub
 from database import db
-from utils import check_admin, dt_to_moscow, escape_md
+from utils import check_admin, dt_to_moscow, escape_md, exit_kb
 
 # Clash Mi на всех системах. На iPhone он есть в российском App Store; для
 # остальных систем — сборки с GitHub (для Android — apk).
@@ -94,7 +94,9 @@ async def client_sub_handler(update: Update, context: ContextTypes.DEFAULT_TYPE,
     await query.answer()
     link = await _link(uuid_val)
     if not link:
-        await context.bot.send_message(chat_id=query.message.chat_id, text="Подписка временно недоступна. Конфиг AmneziaWG остаётся рабочим.")
+        await context.bot.send_message(chat_id=query.message.chat_id,
+            text="Подписка временно недоступна. Конфиг AmneziaWG остаётся рабочим.",
+            reply_markup=exit_kb(("🔙 К ключу", f"client_key_manage_{uuid_val}"), to_client=True))
         return
     await _send_sub(context.bot, query.message.chat_id, user, link,
                     f"client_key_manage_{uuid_val}")

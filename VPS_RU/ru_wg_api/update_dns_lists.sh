@@ -67,7 +67,6 @@ for cat in $CATS; do
     # прежнего источника не считается свежим, иначе новый список доехал бы
     # только через полсуток.
     if [ "$(cat "$CACHE_DIR/$cat.src" 2>/dev/null)" != "$urls" ]; then
-        rm -f "$CACHE_DIR/$cat.src"
         FORCE_THIS=1
     else
         FORCE_THIS=0
@@ -78,8 +77,9 @@ for cat in $CATS; do
             continue
         fi
     fi
-    tmp="$(mktemp)"
+    tmp="$(mktemp "$CACHE_DIR/.${cat}.XXXXXX")"
     ok=0
+    incomplete=0
     # Источник может быть записан как «основной|запасной»: тот же список с
     # зеркала. Берём первый, кто ответил, — дважды одно и то же не качаем.
     for spec in $urls; do
@@ -97,12 +97,32 @@ for cat in $CATS; do
             rm -f "$part"
             echo "[dns-lists] не скачалось: $url"
         done
-        [ "$got" = 1 ] || echo "[dns-lists] источник недоступен целиком: ${alts[0]}"
+        if [ "$got" != 1 ]; then
+            incomplete=1
+            echo "[dns-lists] источник недоступен целиком: ${alts[0]}"
+        fi
     done
     lines="$(wc -l < "$tmp" 2>/dev/null || echo 0)"
-    if [ "$ok" = "1" ] && [ "$lines" -ge "$MIN_LINES" ]; then
-        mv "$tmp" "$CACHE_DIR/$cat.txt"
-        printf '%s' "$urls" > "$CACHE_DIR/$cat.src"
+    if [ "$ok" = "1" ] && [ "$lines" -ge "$MIN_LINES" ] && { [ "$incomplete" = "0" ] || [ ! -s "$CACHE_DIR/$cat.txt" ]; }; then
+        if ! mv "$tmp" "$CACHE_DIR/$cat.txt"; then
+            rm -f "$tmp"
+            echo "[dns-lists] $cat: не удалось заменить кэш"
+            continue
+        fi
+        if [ "$incomplete" = "0" ]; then
+            if marker="$(mktemp "$CACHE_DIR/.${cat}.src.XXXXXX")"; then
+                if ! printf '%s' "$urls" > "$marker" || ! mv "$marker" "$CACHE_DIR/$cat.src"; then
+                    rm -f "$marker"
+                    rm -f "$CACHE_DIR/$cat.src"
+                    echo "[dns-lists] $cat: не удалось записать источник"
+                fi
+            else
+                rm -f "$CACHE_DIR/$cat.src"
+            fi
+        else
+            # First install: a partial list is better than none, but retry later.
+            rm -f "$CACHE_DIR/$cat.src"
+        fi
         echo "[dns-lists] $cat обновлён: $lines строк"
     else
         rm -f "$tmp"

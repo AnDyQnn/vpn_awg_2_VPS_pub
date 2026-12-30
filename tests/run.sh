@@ -5,6 +5,7 @@
 #   tests/run.sh bot          — только бот (нужна база, поднимется сама)
 #   tests/run.sh node         — только узел (нужен привилегированный контейнер)
 #   tests/run.sh de           — только агент Германии
+#   tests/run.sh backup       — отдельный стенд зашифрованного бэкапа
 #   tests/run.sh contract     — сверка базы с узлом, на стенде из двух контейнеров
 #   tests/run.sh bot verdict_test.py ...   — выборочно
 #   tests/run.sh -f bot       — пересоздать базу с нуля
@@ -41,7 +42,7 @@ FRESH=""
 if [ "$1" = "-f" ]; then FRESH=1; shift; fi
 
 WHAT="${1:-all}"
-case "$WHAT" in bot|node|de|contract|all) shift 2>/dev/null || true;; *) WHAT="all";; esac
+case "$WHAT" in bot|node|de|contract|backup|all) shift 2>/dev/null || true;; *) WHAT="all";; esac
 
 PASS=0
 FAIL=0
@@ -226,6 +227,13 @@ fi
 if [ "$WHAT" = "contract" ] || [ "$WHAT" = "all" ]; then
     echo "=== сверка базы с узлом (стенд) ==="
     run_contract
+fi
+
+if [ "$WHAT" = "backup" ] || [ "$WHAT" = "all" ]; then
+    echo "=== резервные копии (изолированный стенд) ==="
+    docker build -q -t vpn-bot-test "$(dpath "$ROOT/VPS_RU/bot")" >/dev/null
+    rc=0; out=$(sh "$TESTS_DIR/contract/backup_stand.sh" 2>&1) || rc=$?
+    report "backup_restore_test.py" "$out" "$rc"
 fi
 
 echo "------------------------------------"
