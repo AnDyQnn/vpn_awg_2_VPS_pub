@@ -19,6 +19,11 @@
 # самой ноде — из аудита и из недельной уборки.
 set -e
 export MSYS_NO_PATHCONV=1
+# Match production compose on Linux. On Desktop/Windows the Docker VM supplies its own modules.
+MODULES_MOUNT=""
+if [ "$(uname -s)" = Linux ] && [ -d /lib/modules ]; then
+    MODULES_MOUNT="-v /lib/modules:/lib/modules:ro"
+fi
 
 TESTS_DIR="$(cd "$(dirname "$0")" && pwd)"
 ROOT="$(dirname "$TESTS_DIR")"
@@ -99,7 +104,7 @@ run_bot() {
 run_node() {
     docker build -q -t vpn-wg-test "$(dpath "$ROOT/VPS_RU/ru_wg_api")" >/dev/null
     for t in "$@"; do
-        rc=0; out=$(docker run --rm --privileged --entrypoint sh \
+        rc=0; out=$(docker run --rm --privileged $MODULES_MOUNT --entrypoint sh \
             -v "$(dpath "$TESTS_DIR")/node/$t:/t.py" \
             -v "$(dpath "$ROOT")/scripts:/scripts:ro" \
             -v "$(dpath "$ROOT")/VPS_RU/scripts:/nodescripts:ro" \
@@ -121,7 +126,7 @@ run_de() {
                 *.py) cmd="/opt/venv/bin/python3 -m pip install -q httpx 2>/dev/null; /opt/venv/bin/python3 /t" ;;
                 *)    cmd="apk add --no-cache -q curl iptables >/dev/null 2>&1; sh /t" ;;
             esac
-            rc=0; out=$(docker run --rm --privileged --entrypoint sh                 -v "$(dpath "$TESTS_DIR")/de/$t:/t" vpn-de-test -c "$cmd" 2>&1) || rc=$?
+            rc=0; out=$(docker run --rm --privileged $MODULES_MOUNT --entrypoint sh                 -v "$(dpath "$TESTS_DIR")/de/$t:/t" vpn-de-test -c "$cmd" 2>&1) || rc=$?
         fi
         report "$t" "$out" "$rc"
     done
@@ -158,7 +163,7 @@ run_contract() {
     }
     cleanup_contract
     trap cleanup_contract EXIT
-    docker run -d --name ctr-node --privileged --network vpntest \
+    docker run -d --name ctr-node --privileged $MODULES_MOUNT --network vpntest \
         -e API_TOKEN=contract-fixture -e SERVER_URL=127.0.0.1 vpn-wg-test >/dev/null
     i=0
     while [ $i -lt 30 ]; do
@@ -167,7 +172,7 @@ run_contract() {
     done
     [ "$i" -lt 30 ] || { echo "RU стенда не запустился"; exit 1; }
     # Сверка проверяет обе ноды; создаём настоящий DE, а не игнорируем её ошибки.
-    docker run -d --name ctr-de --privileged --network vpntest \
+    docker run -d --name ctr-de --privileged $MODULES_MOUNT --network vpntest \
         -e API_TOKEN=contract-fixture --entrypoint sh vpn-de-test \
         -c 'mkdir -p /etc/amnezia/amneziawg; while [ ! -s /etc/amnezia/amneziawg/wg0.conf ]; do sleep 1; done; exec /run_api.sh' >/dev/null
     node_ip=$(docker inspect -f '{{(index .NetworkSettings.Networks "vpntest").IPAddress}}' ctr-node)

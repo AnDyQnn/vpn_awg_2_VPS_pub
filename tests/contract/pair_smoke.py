@@ -20,6 +20,8 @@ ru, de, client = [prefix + "-" + x for x in ("ru", "de", "client")]
 token = "fixture-" + uuid.uuid4().hex
 created = []
 net_created = False
+module_mount = (["--mount","type=bind,source=/lib/modules,target=/lib/modules,readonly"]
+                if sys.platform.startswith("linux") and Path("/lib/modules").is_dir() else [])
 
 def run(*a, check=True, timeout=60):
     r = sp.run(["docker", *a], text=True, capture_output=True, timeout=timeout)
@@ -66,12 +68,12 @@ try:
     with tempfile.TemporaryDirectory(prefix="vpn-pair-") as directory:
         root=Path(directory)
         de_dir=root/"de"; de_dir.mkdir()
-        start(ru,ru_image,"--privileged","--ip",ru_ip,"--network-alias","node.audit.test",
+        start(ru,ru_image,"--privileged",*module_mount,"--ip",ru_ip,"--network-alias","node.audit.test",
               "-e","SERVER_URL="+ru_ip,"-e","API_TOKEN="+token)
         wait("RU API штатного entrypoint",lambda:api("/api/health").get("status")=="ok")
         cfg_de=api("/api/peers",{"name":"DE_AGENT","uid":"fixture-de"})
         (de_dir/"wg0.conf").write_text(cfg_de["config"],encoding="utf-8")
-        start(de,de_image,"--privileged","--ip",de_ip,"-e","API_TOKEN="+token,
+        start(de,de_image,"--privileged",*module_mount,"--ip",de_ip,"-e","API_TOKEN="+token,
               "--mount",f"type=bind,source={de_dir},target=/etc/amnezia/amneziawg")
         wait("DE API штатного entrypoint",lambda:api("/api/health",host=de).get("status")=="ok")
         wait("RU-DE ping через туннель",lambda:run("exec",de,"ping","-c","1","-W","2","10.13.13.1",check=False).returncode==0)

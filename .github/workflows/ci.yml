@@ -26,6 +26,11 @@ jobs:
       - name: Bot regression
         run: |
           sh tests/run.sh bot audit_regressions_test.py clashsub_test.py regen_notify_test.py reissue_keeps_person_test.py retired_not_ghost_test.py roles_names_test.py filter_allow_test.py error_handler_test.py
+      - name: Host netfilter modules (Linux test runner)
+        run: |
+          test -d "/lib/modules/$(uname -r)"
+          sudo modprobe -a ip_tables iptable_filter iptable_nat iptable_mangle ip_set ip_set_hash_net xt_set xt_conntrack xt_TCPMSS
+          sudo iptables-legacy -t nat -S >/dev/null
       - name: RU node regression
         run: |
           sh tests/run.sh node audit_regressions_test.py acl_fw_test.py reject_test.py dns_tcp_upstream_test.py
